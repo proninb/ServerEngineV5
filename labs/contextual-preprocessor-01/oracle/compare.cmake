@@ -1,0 +1,22 @@
+# Compare token spellings with the configured native compiler preprocessor.
+# Do not execute or compile the input as a C++ program (the DSL permits
+# multiple declarations in the same source occurrence).
+file(MAKE_DIRECTORY "${SCRATCH}")
+if(MSVC_MODE)
+  execute_process(COMMAND "${COMPILER}" /nologo /EP /Zc:preprocessor /std:c++20 "${ORACLE}/main.cpp" OUTPUT_FILE "${SCRATCH}/native.cpp" ERROR_VARIABLE err RESULT_VARIABLE rc)
+else()
+  execute_process(COMMAND "${COMPILER}" -std=c++20 -E -P "${ORACLE}/main.cpp" OUTPUT_FILE "${SCRATCH}/native.cpp" ERROR_VARIABLE err RESULT_VARIABLE rc)
+endif()
+if(NOT rc STREQUAL "0")
+  message(FATAL_ERROR "Native preprocessor failed (${rc}): ${err}")
+endif()
+file(WRITE "${SCRATCH}/list.tsv" "S\tnative.cpp\n")
+execute_process(COMMAND "${BENCH}" --dump "${SCRATCH}" "${SCRATCH}/list.tsv" "${SCRATCH}/list.tsv" OUTPUT_VARIABLE native ERROR_VARIABLE err RESULT_VARIABLE rc)
+if(NOT rc STREQUAL "0")
+  message(FATAL_ERROR "Native output relex failed: ${err}")
+endif()
+execute_process(COMMAND "${BENCH}" --dump "${ORACLE}" "${ORACLE}/catalog.tsv" "${ORACLE}/entries.tsv" OUTPUT_VARIABLE actual ERROR_VARIABLE err RESULT_VARIABLE rc)
+if(NOT rc STREQUAL "0" OR NOT actual STREQUAL native)
+  message(FATAL_ERROR "Native oracle mismatch (${rc}): ${err}\nNative: ${native}\nActual: ${actual}")
+endif()
+message(STATUS "NATIVE_PREPROCESSOR_ORACLE_MATCH")
