@@ -1,0 +1,14 @@
+﻿/build/
+/out/
+/.vs/
+/CMakeUserPresets.json
+*.user
+*.suo
+*.obj
+*.pdb
+*.exe
+*.dll
+*.lib
+*.bin
+*.log
+__pycache__/
