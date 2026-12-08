@@ -1,0 +1,5 @@
+# 01C-FIX2 explicit full class template specialization
+
+A full specialization is a separate definition with the same canonical template-id used by implicit instantiation. Canonical arguments are resolved nominal type identities and checked int32 values. A specialization records its primary definition ID, concrete arguments, own members/bases/initializers and own layout. The existing nominal index selects it before the primary. Repeated inclusion of the same declaration is idempotent; conflicting definitions and late specializations fail closed. This scoped compiler eagerly instantiates even pointer template-ids; specialization after any such lookup is conservatively rejected. Primary/partial specialization ordering, specialization forward declarations, non-int non-type parameters and full C++ instantiation semantics are not implemented. No changes to native-block preprocessing or project sources.
+
+Avoid unsigned unary minus in align_up (MSVC C4146); preserve unsigned checked alignment.
