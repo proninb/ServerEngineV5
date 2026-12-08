@@ -60,8 +60,8 @@ private:
     server_status register_file(const std::filesystem::path& path, file_kind kind, bool declared, file_id& id) {
         filesystem_path_key key;
         if (make_filesystem_path_key(path,key) != filesystem_path_result::success) return server_status::io_error;
-        const auto existing = lookup.find(key);
-        if (existing != lookup.end()) {
+        const auto existing = candidate.lookup.find(key);
+        if (existing != candidate.lookup.end()) {
             id = existing->second;
             const auto i = id.value()-1;
             if (candidate.catalog[i].kind != kind)
@@ -79,7 +79,7 @@ private:
         id = file_id{static_cast<std::uint32_t>(candidate.catalog.size()+1)};
         candidate.catalog.push_back({path,kind,no_project_node});
         states.push_back({declared,false,false});
-        lookup.emplace(std::move(key),id);
+        candidate.lookup.emplace(std::move(key),id);
         return server_status::success;
     }
     server_status acquire(file_id id) {
@@ -90,7 +90,8 @@ private:
         if (result != snapshot_result::acquired) return acquisition_failure(diagnostics,op,f.path,result);
         if (candidate.snapshots.size() >= no_project_node) return server_status::io_error;
         f.snapshot_slot = static_cast<std::uint32_t>(candidate.snapshots.size());
-        candidate.snapshots.push_back(std::move(bytes));
+        candidate.snapshots.emplace_back();
+        pending_project_snapshots.push_back(std::make_unique<std::string>(std::move(bytes)));
         return server_status::success;
     }
     server_status visit(file_id id, std::uint32_t parent, std::size_t depth) {
@@ -108,10 +109,13 @@ private:
         std::vector<project_configuration_dependency> dependencies;
         project_configuration_document document;
         const bool root = parent == no_project_node;
-        auto status = read_project_configuration(candidate.snapshots[candidate.catalog[index].snapshot_slot],path,op,diagnostics,
+        const auto snapshot_slot = candidate.catalog[index].snapshot_slot;
+        auto status = read_project_configuration(*pending_project_snapshots[snapshot_slot],path,op,diagnostics,
             dependencies, root ? project_configuration_scope::root : project_configuration_scope::nested,
             root ? &candidate.pp : nullptr, root ? &candidate.runtime : nullptr, &document);
         if (!succeeded(status)) return status;
+        // Freeze the exact allocation before publishing/visiting children.
+        candidate.snapshots[snapshot_slot] = std::move(pending_project_snapshots[snapshot_slot]);
         states[index].visited = true;
         std::vector<file_id> resolved; resolved.reserve(dependencies.size());
         // Register every immediate declaration before visiting any nested Project.
@@ -176,7 +180,8 @@ private:
     operation_id op;
     diagnostic_collection& diagnostics;
     project_configuration candidate;
-    std::unordered_map<filesystem_path_key,file_id,filesystem_path_key_hash> lookup;
+    // Mutable construction-only staging, indexed by the existing snapshot slot.
+    std::vector<std::unique_ptr<std::string>> pending_project_snapshots;
     std::vector<flags> states;
     std::vector<file_id> edge_marks;
 };
@@ -189,7 +194,7 @@ server_status compose_project_configuration(const std::filesystem::path& path,op
 
 std::string_view project_configuration::snapshot(file_id id) const noexcept {
     const auto* file=find(id);
-    return file && file->snapshot_slot < snapshots.size() ? std::string_view{snapshots[file->snapshot_slot]} : std::string_view{};
+    return file && file->snapshot_slot < snapshots.size() ? std::string_view{*snapshots[file->snapshot_slot]} : std::string_view{};
 }
 namespace {
 std::string_view slice(std::string_view bytes,std::uint32_t offset,std::uint32_t length) noexcept {
@@ -253,10 +258,13 @@ server_status prepare_project_assigns(project_configuration& cfg,operation_id op
             }
         }
         if(bytes.size()>no_project_node-cfg.snapshots.size()) return server_status::io_error;
-        cfg.snapshots.reserve(cfg.snapshots.size()+bytes.size());
-        for (std::size_t i=0;i<bytes.size();++i) {
+        std::vector<std::unique_ptr<const std::string>> owned;
+        owned.reserve(bytes.size());
+        for (auto& body:bytes) owned.push_back(std::make_unique<const std::string>(std::move(body)));
+        cfg.snapshots.reserve(cfg.snapshots.size()+owned.size());
+        for (std::size_t i=0;i<owned.size();++i) {
             cfg.catalog[cfg.assign_roots[i].value()-1].snapshot_slot=static_cast<std::uint32_t>(cfg.snapshots.size());
-            cfg.snapshots.push_back(std::move(bytes[i]));
+            cfg.snapshots.push_back(std::move(owned[i]));
         }
         cfg.records=std::move(records);
         cfg.prepared=true;

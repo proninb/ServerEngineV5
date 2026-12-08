@@ -43,4 +43,18 @@ if(BUILD_TESTING)
         add_test(NAME ${target} COMMAND ${target})
         set_tests_properties(${target} PROPERTIES WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/tests/${target}")
     endforeach()
+
+    # Physical frontend and a separate lexical differential driver. No V4 source
+    # or separate production library is linked into either target.
+    find_package(Threads REQUIRED)
+    add_executable(v5_frontend_physical_contract tests/frontend/frontend_physical_contract.cpp)
+    v5_add_frontend_physical(v5_frontend_physical_contract)
+    v5_configure_executable(v5_frontend_physical_contract)
+    file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/tests/v5_frontend_physical_contract")
+    add_test(NAME v5_frontend_physical_contract COMMAND v5_frontend_physical_contract)
+    set_tests_properties(v5_frontend_physical_contract PROPERTIES
+        WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/tests/v5_frontend_physical_contract")
+    add_executable(v5_lexer_oracle tests/frontend/lexer_oracle.cpp)
+    v5_add_frontend_physical(v5_lexer_oracle)
+    v5_configure_executable(v5_lexer_oracle)
 endif()

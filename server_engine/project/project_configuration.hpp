@@ -3,6 +3,9 @@
 #pragma once
 #include "project_configuration_loader.hpp"
 #include "file/file_id.hpp"
+#include "../filesystem_path.hpp"
+#include <memory>
+#include <unordered_map>
 #include <span>
 #include <string_view>
 
@@ -26,6 +29,11 @@ struct project_assign_record final {
 };
 class project_configuration final {
 public:
+    project_configuration() = default;
+    project_configuration(const project_configuration&) = delete;
+    project_configuration& operator=(const project_configuration&) = delete;
+    project_configuration(project_configuration&&) = default;
+    project_configuration& operator=(project_configuration&&) = default;
     [[nodiscard]] std::span<const project_input_file> files() const noexcept { return catalog; }
     [[nodiscard]] std::span<const project_tree_node> tree() const noexcept { return nodes; }
     [[nodiscard]] std::span<const project_input_edge> edges() const noexcept { return relations; }
@@ -43,10 +51,13 @@ public:
     [[nodiscard]] std::string_view assign_target(const project_assign_record&) const noexcept;
     [[nodiscard]] bool assigns_prepared() const noexcept { return prepared; }
 private:
-    // Only acquired Project JSON/Assign bytes are kept here; source/header
-    // ownership will move into the production Source Store at its integration.
+    // One operation-local physical catalog and path index, extended by frontend.
     std::vector<project_input_file> catalog;
-    std::vector<std::string> snapshots; // sparse; only acquired JSON/Assign bodies
+    std::unordered_map<filesystem_path_key,file_id,filesystem_path_key_hash> lookup;
+    // One immutable snapshot object per acquired file. Views remain valid when
+    // the slot vector grows; moving the configuration transfers ownership.
+    std::vector<std::unique_ptr<const std::string>> snapshots;
+    bool frontend_prepared = false;
     std::vector<project_tree_node> nodes;
     std::vector<project_input_edge> relations;
     std::vector<file_id> header_roots, source_roots, assign_roots;
@@ -55,6 +66,7 @@ private:
     std::vector<project_assign_record> records;
     bool prepared = false;
     friend class project_composer;
+    friend class frontend_builder;
     friend server_status prepare_project_assigns(project_configuration&, operation_id, diagnostic_collection&);
 };
 // Composes without reading Header/Source/Assign bodies or loading Tasks/IC.

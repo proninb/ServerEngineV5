@@ -71,3 +71,22 @@ function(v5_add_project_configuration target)
         "${root}/server_engine/project/file/source_snapshot.cpp"
         "${root}/server_engine/project/task/task_configuration.cpp")
 endfunction()
+
+# Production physical frontend; the same sources are attached directly to tests and the future Server.
+function(v5_add_frontend_physical target)
+    get_target_property(attached "${target}" V5_FRONTEND_PHYSICAL_ATTACHED)
+    if(attached)
+        message(FATAL_ERROR "Frontend physical sources already attached to ${target}")
+    endif()
+    set_property(TARGET "${target}" PROPERTY V5_FRONTEND_PHYSICAL_ATTACHED TRUE)
+    get_target_property(configured "${target}" V5_PROJECT_CONFIGURATION_ATTACHED)
+    if(NOT configured)
+        v5_add_project_configuration("${target}")
+    endif()
+    set(root "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/..")
+    target_sources("${target}" PRIVATE
+        "${root}/server_engine/project/frontend/lexer.cpp"
+        "${root}/server_engine/project/frontend/lexical_stream.cpp"
+        "${root}/server_engine/project/frontend/frontend_physical.cpp")
+    target_link_libraries("${target}" PRIVATE Threads::Threads)
+endfunction()
