@@ -12,6 +12,22 @@ struct header_location final { file_id file; source_range range; };
 enum class header_contribution_kind : std::uint8_t {declaration,definition,alias,object,dependency};
 struct header_contribution final { identity_ref who; file_id root; header_location location; header_contribution_kind kind; };
 struct header_warning final { header_location location; }; // duplicate identical using alias (2035)
+// Only template bodies are retained; ordinary declarations remain streaming.
+// Locations refer to the original Project file catalog, not replay storage.
+struct header_template_token final {
+    std::uint64_t bits=0;
+    header_location location{};
+    string_id identifier{};
+    token_kind kind=token_kind::invalid;
+    std::uint8_t numeric=0; // 0 invalid/not numeric, 1 integer, 2 real
+};
+struct header_template_parameter final {string_id name;bool type=false;};
+struct header_template_definition final {
+    identity_ref who,scope;
+    file_id root;
+    std::vector<header_template_parameter> parameters;
+    std::vector<header_template_token> tokens;
+};
 class header_compilation final {
 public:
     header_compilation():identities(strings),types(strings,identities),objects(types,identities){}
@@ -24,6 +40,9 @@ public:
     // Derived using aliases keep WHO, but refer to an existing canonical expression.
     // Source must consult this same map; no second type definition is created.
     std::unordered_map<std::uint32_t,semantic_type_ref> derived_aliases;
+    std::unordered_map<std::uint32_t,header_template_definition> templates;
+    std::unordered_map<std::uint32_t,header_template_definition> specializations;
+    std::uint64_t template_requests=0,template_replays=0,template_hits=0;
     std::vector<header_contribution> contributions;
     std::vector<header_warning> warnings;
     [[nodiscard]] semantic_type_ref alias(identity_ref id) const noexcept {
