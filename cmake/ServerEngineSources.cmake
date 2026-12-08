@@ -105,3 +105,29 @@ function(v5_add_frontend_contextual target)
     set(root "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/..")
     target_sources("${target}" PRIVATE "${root}/server_engine/project/frontend/frontend_contextual.cpp")
 endfunction()
+
+# Fresh-PUBLISH semantic name and WHO identity. No Graph or persistence dependency.
+function(v5_add_semantic_identity target)
+    get_target_property(attached "${target}" V5_SEMANTIC_IDENTITY_ATTACHED)
+    if(attached)
+        message(FATAL_ERROR "Semantic identity already attached to ${target}")
+    endif()
+    set_property(TARGET "${target}" PROPERTY V5_SEMANTIC_IDENTITY_ATTACHED TRUE)
+    get_target_property(kind "${target}" TYPE)
+    if(NOT kind STREQUAL "EXECUTABLE")
+        message(FATAL_ERROR "Semantic identity must be attached to a V5 executable")
+    endif()
+    set(root "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/..")
+    target_include_directories("${target}" PRIVATE "${root}/server_engine")
+    target_sources("${target}" PRIVATE
+        "${root}/server_engine/project/string/string_table.cpp"
+        "${root}/server_engine/project/semantic/identity.cpp")
+endfunction()
+
+# Scoped Header/Source experiment, not a second production parser.
+function(v5_add_header_source_slice target)
+    v5_add_frontend_contextual("${target}")
+    v5_add_semantic_identity("${target}")
+    set(root "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/..")
+    target_sources("${target}" PRIVATE "${root}/server_engine/project/semantic/header_source_slice.cpp")
+endfunction()
