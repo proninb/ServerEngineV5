@@ -99,5 +99,53 @@ server_status prepared_types::define_record(identity_ref id,semantic_record_kind
         fields.insert(fields.end(),m.begin(),m.end());parents.insert(parents.end(),b.begin(),b.end());for(std::size_t i=0;i<v.size();++i)if(v[i]!=semantic_value{})instructions.push_back({static_cast<std::uint32_t>(i),v[i]});r.record_kind=kind;r.polymorphic=polymorphic;r.index_member=index;r.defined=true;return ok;
     }catch(...){return fail;}
 }
-std::size_t prepared_types::storage_bytes() const noexcept{return locations.capacity()*sizeof(std::uint32_t)+records.capacity()*sizeof(semantic_named_type)+fields.capacity()*sizeof(semantic_member)+parents.capacity()*sizeof(semantic_base)+instructions.capacity()*sizeof(semantic_instruction)+member_index.capacity()*sizeof(member_slot)+expressions.capacity()*sizeof(semantic_derived)+derived_index.capacity()*sizeof(derived_slot);}
+std::size_t prepared_types::storage_bytes() const noexcept{return enums.capacity()*sizeof(identity_ref)+locations.capacity()*sizeof(std::uint32_t)+records.capacity()*sizeof(semantic_named_type)+fields.capacity()*sizeof(semantic_member)+parents.capacity()*sizeof(semantic_base)+instructions.capacity()*sizeof(semantic_instruction)+member_index.capacity()*sizeof(member_slot)+expressions.capacity()*sizeof(semantic_derived)+derived_index.capacity()*sizeof(derived_slot);}
+namespace {
+bool enum_fits(semantic_intrinsic t,semantic_value v) noexcept {
+    unsigned width=0;bool sign=false;
+    switch(t){
+    case semantic_intrinsic::bool_type:return v.bits()<=1;
+    case semantic_intrinsic::char_type:case semantic_intrinsic::signed_char:sign=true;width=8;break;
+    case semantic_intrinsic::unsigned_char:case semantic_intrinsic::char8_type:width=8;break;
+    case semantic_intrinsic::signed_short:sign=true;width=16;break;
+    case semantic_intrinsic::unsigned_short:case semantic_intrinsic::char16_type:width=16;break;
+    case semantic_intrinsic::signed_int:sign=true;width=32;break;
+    case semantic_intrinsic::unsigned_int:case semantic_intrinsic::char32_type:width=32;break;
+    case semantic_intrinsic::signed_long:case semantic_intrinsic::signed_long_long:case semantic_intrinsic::wchar_type:sign=true;width=64;break;
+    case semantic_intrinsic::unsigned_long:case semantic_intrinsic::unsigned_long_long:width=64;break;
+    default:return false;
+    }
+    if(v.kind==semantic_value_kind::signed_integer&&(v.bits()>>63))return sign&&(width==64||v.bits()>=std::uint64_t{0}-(std::uint64_t{1}<<(width-1)));
+    return (width==64&&!sign)||v.bits()<=((std::uint64_t{1}<<(width-(sign?1:0)))-1);
+}
+}
+server_status prepared_types::define_enum(identity_ref id,semantic_intrinsic storage,bool scoped,bool fixed,bool body,std::span<const semantic_member> m,std::span<const semantic_value> v) noexcept {
+    if(!who.contains(id)||id.kind()!=identity_kind::type||storage<semantic_intrinsic::bool_type||storage>semantic_intrinsic::unsigned_long_long||m.size()!=v.size()||(!body&&(!fixed||!m.empty())))return bad;
+    for(std::size_t i=0;i<m.size();++i){if(!names.contains(m[i].name)||m[i].type!=intrinsic(storage)||!valid_value(v[i])||(v[i].kind!=semantic_value_kind::signed_integer&&v[i].kind!=semantic_value_kind::unsigned_integer)||!enum_fits(storage,v[i]))return bad;}
+    const auto flags=static_cast<std::uint8_t>((scoped?1:0)|(fixed?2:0)|(body?4:0));
+    const auto slot=record_slot(id);
+    if(slot){const auto& r=records[slot-1];if(r.kind!=semantic_named_kind::enumeration||(r.enum_flags&3)!=(flags&3)||(fixed&&r.storage!=storage))return bad;if(!body)return ok;if(r.enum_flags&4){if(r.storage!=storage||r.members.count!=m.size())return bad;const auto old=members(id);for(std::size_t i=0;i<m.size();++i)if(old[i].name!=m[i].name||construction(id,static_cast<std::uint32_t>(i))!=v[i])return bad;return ok;}}
+    try{
+        // Declaration-local scratch; reject duplicates before publication.
+        std::vector<member_slot> sorted;sorted.reserve(m.size());for(std::size_t i=0;i<m.size();++i)sorted.push_back({m[i].name.value(),static_cast<std::uint32_t>(i)});
+        std::sort(sorted.begin(),sorted.end(),[](auto a,auto b){return a.name<b.name;});
+        if(std::adjacent_find(sorted.begin(),sorted.end(),[](auto a,auto b){return a.name==b.name;})!=sorted.end())return bad;
+        if(!reserve_append(fields,m.size())||!reserve_append(member_index,m.size())||!reserve_append(instructions,v.size())||(!slot&&!reserve_append(enums,1)))return fail;
+        semantic_named_type r{};r.who=id;r.kind=semantic_named_kind::enumeration;r.storage=storage;r.defined=true;r.enum_flags=flags;
+        r.members={static_cast<std::uint32_t>(fields.size()),static_cast<std::uint32_t>(m.size())};r.program={static_cast<std::uint32_t>(instructions.size()),static_cast<std::uint32_t>(v.size())};
+        if(!slot){const auto st=append_type(r);if(!succeeded(st))return st;enums.push_back(id);}else records[slot-1]=r;
+        fields.insert(fields.end(),m.begin(),m.end());member_index.insert(member_index.end(),sorted.begin(),sorted.end());for(std::size_t i=0;i<v.size();++i)instructions.push_back({static_cast<std::uint32_t>(i),v[i]});return ok;
+    }catch(...){return fail;}
+}
+bool prepared_types::enum_constant(identity_ref scope,string_id name,bool qualified,identity_ref& owner,semantic_value& value) const noexcept {
+    owner={};value={};for(auto current=scope;current;){identity_ref found{};semantic_value candidate{};for(auto id:enums){const auto* r=find(id);identity_record rec;if(!r||!(r->enum_flags&4)||!who.record(id,rec))continue;if(qualified?id!=current:(rec.parent!=current||(r->enum_flags&1)))continue;const auto i=find_member(id,name);if(i==no_member)continue;if(found)return false;found=id;candidate=construction(id,i);}if(found){owner=found;value=candidate;return true;}if(qualified||current==who.root())break;identity_record rec;if(!who.record(current,rec))break;current=rec.parent;}return false;
+}
+bool prepared_types::normalize_enum_constant(semantic_type_ref target,identity_ref owner,semantic_value value) const noexcept {
+    if(enums.empty())return !owner;
+    while(const auto* d=derived(target)){if(!cv(d->kind))break;target=d->child;}
+    const auto* dest=target.kind()==semantic_type_kind::named?find(identity_ref::from_raw(0x80000000u|target.payload())):nullptr;
+    if(!owner)return !dest||dest->kind!=semantic_named_kind::enumeration||value.kind==semantic_value_kind::zero;
+    const auto* source=find(owner);if(!source||source->kind!=semantic_named_kind::enumeration||!(source->enum_flags&4)||(value.kind!=semantic_value_kind::signed_integer&&value.kind!=semantic_value_kind::unsigned_integer))return false;
+    return dest&&dest->kind==semantic_named_kind::enumeration?dest->who==owner:!(source->enum_flags&1);
+}
 }
