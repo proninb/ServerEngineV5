@@ -1,0 +1,17 @@
+# V5-24 — Production Project Configuration
+
+Status: IMPLEMENTATION CANDIDATE. Reference V4 `90405b3fb7d2539a2db8a2650946803bd63d495f`.
+
+## Decisions
+
+- Preserve the exact ordered V4 version-1 construction schema, including group flattening for compilation, optional root-only preprocessing, ordered predefines and include directories, relative/absolute locators, and IC/Tasks as runtime resources. The V4 streaming schema handler is adapted only to emit the declaration tree in the same pass, independent of the old manifest/BUILD state.
+- Root/file identities are 1-based first-registration order, independent of tree occurrence. Register all direct inputs before nested composition. Headers may occur more than once; reject repeated Source/Assign/Project and conflicting file kinds; reject cycles and nesting beyond 256. Preserve V4 diagnostic selection for sibling acquisition before visiting children.
+- One temporary path-key map, released on completion. One physical input catalog; root and group names in a separate parent-indexed declaration tree, including repeated Header occurrences. A nested document root is attached under its referencing item. One dependency edge per document/file. No legacy G or File Context, change-token state, repeated content hashes, or duplicate manifest path arena. Snapshot slots allocated only for acquired project/Assign bytes.
+- Preserve the separate V4 runtime-only configuration parser (LOAD does not parse construction sources), task schema and task dependency/schedule validation. Configuration does not launch tasks, read IC contents, or apply startup policies.
+- Assign syntax: `target=source` or `source<TAB>target`, exactly one separator; trim space/tab, CRLF-aware, preserve duplicates/order. Records store byte ranges into one owned Assign snapshot, rather than copying strings into a second arena. Acquire all Assign files before parsing; call only after successful lexical preparation in the future PUBLISH pipeline. No partial committed configuration/Assign output. Separate runtime resource references are not file IDs.
+- Fresh source snapshot uses V4 Windows deny-write/delete sharing and portable size/mtime validation, no BUILD proofs. POSIX metadata observation does not establish atomic content consistency against same-size/same-timestamp concurrent writes. Project reads currently serial; V4 parallel sibling acquisitions are not ported yet, measure before optimizing.
+- All production translation units compiled directly by unified CMake, original three Task/runtime configuration regression sources included. No library or V4 executable/link dependency. Installation extracts exact source blobs from the pinned local V4 git object database, not the working copy; reverse transformation proves modified loader is exactly the selected base plus documented tree projection.
+
+## Boundaries still open
+
+Actual Header/Source acquisition and Token Store integration, include resolution/execution (directories accepted by schema only), compiler semantics and source maps, persistent tree/WHO mapping, Assign encoding/Studio query contract, IC and task execution, BUILD/REBUILD lineage and migration of artifact formats are not proved by this stage. Do not declare full functional parity. Local schema source anchors checked against the pinned GitHub content; actual integrated Windows build and real-project audit are required. No claims about total PUBLISH performance.

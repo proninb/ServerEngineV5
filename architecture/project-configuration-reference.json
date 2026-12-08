@@ -1,0 +1,28 @@
+{
+  "schema": 1,
+  "reference_commit": "90405b3fb7d2539a2db8a2650946803bd63d495f",
+  "git_blobs": {
+    "server_engine/project/project_configuration_loader.hpp": "82fedfb397fa8f03b97c8b2553d6a3d0ef691ac8",
+    "server_engine/project/project_configuration_loader.cpp": "1d9cd04d3bd1a2e39680def148fddc4839d912f2",
+    "server_engine/project/preprocessor_configuration.hpp": "be2d05dad84611071d52ccaa3a61f7a243a3c4e6",
+    "server_engine/project/file/file_id.hpp": "00448df31b0a147195b72c85f4e1cb72476c7784",
+    "server_engine/project/file/file_kind.hpp": "75599564ca33088aa187fd0e54809d6ecccbda13",
+    "server_engine/project/project_path.hpp": "c3058b65de58d8579d831957f42ab58ddc52144f",
+    "server_engine/project/project_path.cpp": "4ff2e70bcbe626db737ba9fab1c3f5bf165beb9f",
+    "server_engine/project/task/task_configuration.hpp": "580c9d39b0cf7fff33a20349f71fcbdd861dd59f",
+    "server_engine/project/task/task_configuration.cpp": "23efcbd6391078d4439fd2dcdd93e438ca7a2a43",
+    "tests/project_runtime_configuration_tests.cpp": "f880f8e000ce1e17ea6eefbab9d328dc0148db57",
+    "tests/task_configuration_tests.cpp": "20a81575e560889a5114b9da1444578be56ad785",
+    "tests/task_config_02_negative_tests.cpp": "008149e34f71145bea9a2722ba48b8f60870fbdd"
+  },
+  "adapted": [
+    "server_engine/project/project_configuration_loader.hpp",
+    "server_engine/project/project_configuration_loader.cpp"
+  ],
+  "reviewed_reference": {
+    "server_engine/project/project_configuration_manifest.cpp": "22ff3648c6767e72d0d41d119cd9518e241cba8f",
+    "server_engine/project/file/file_identity.cpp": "d61a89cce341962deb79cf5daaca8fb359ebc272",
+    "server_engine/project/assign/assign_input.cpp": "c249f2e218164562df9d770bf5a885fbbf4c9aec",
+    "server_engine/project/assign/assign_table.cpp": "9592b2504b87ac3dd00171dcc256805c8bcf31cf"
+  }
+}

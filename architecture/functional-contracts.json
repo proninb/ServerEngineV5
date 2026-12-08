@@ -1,0 +1,569 @@
+{
+  "schema": 1,
+  "reference_commit": "90405b3fb7d2539a2db8a2650946803bd63d495f",
+  "status": "INITIAL_CONTRACT_INVENTORY_NOT_FULL_PARITY",
+  "contracts": [
+    {
+      "id": "operation",
+      "strategy": "KEEP",
+      "source_paths": [
+        "server_engine/operation.hpp",
+        "server_engine/server_status.hpp",
+        "server_engine/server_state.hpp",
+        "server_engine/server.hpp"
+      ],
+      "v5_candidates": [
+        "server_engine/operation.hpp",
+        "server_engine/server_status.hpp",
+        "server_engine/server_state.hpp",
+        "server_engine/server_mode.hpp",
+        "tests/core/core_contract.cpp"
+      ],
+      "required_behavior": "Stable statuses, operation correlation, states, transition order and failure responses.",
+      "reference_tests": [
+        "tests/server_policy_tests.cpp"
+      ],
+      "status": "OPEN",
+      "foundation_evidence": "Status/state domains implemented; server transition execution still open."
+    },
+    {
+      "id": "diagnostics",
+      "strategy": "KEEP",
+      "source_paths": [
+        "server_engine/diagnostics/",
+        "server_engine/project/project_full_construction.cpp"
+      ],
+      "v5_candidates": [
+        "server_engine/diagnostics/",
+        "server_engine/operation.hpp",
+        "tests/diagnostics/",
+        "cmake/ServerEngineSources.cmake",
+        "CMakeLists.txt"
+      ],
+      "required_behavior": "All descriptor identities and formatter; operation-local snapshots, error selection, warning order and suppression; compiler/server integration.",
+      "reference_tests": [
+        "tests/frontend_regression_tests.cpp",
+        "tests/header_v2_semantic_contract_cases.hpp",
+        "tests/tcp_json_protocol_tests.cpp"
+      ],
+      "status": "OPEN"
+    },
+    {
+      "id": "configuration",
+      "strategy": "KEEP",
+      "source_paths": [
+        "server_engine/configuration/",
+        "server_engine/json/"
+      ],
+      "v5_candidates": [
+        "server_engine/configuration/",
+        "server_engine/json/",
+        "server_engine/filesystem_path.hpp",
+        "server_engine/filesystem_path.cpp",
+        "server_engine/shared_memory_name.hpp",
+        "tests/server_configuration_tests.cpp",
+        "tests/core/core_contract.cpp"
+      ],
+      "required_behavior": "All server settings, defaults, malformed/invalid input and version diagnostics.",
+      "reference_tests": [
+        "tests/server_configuration_tests.cpp",
+        "tests/project_runtime_configuration_tests.cpp"
+      ],
+      "status": "OPEN",
+      "foundation_evidence": "Exact V4 schema/JSON core; no startup behavior or Project configuration parity claim."
+    },
+    {
+      "id": "license",
+      "strategy": "KEEP",
+      "source_paths": [
+        "server_engine/license/",
+        "server_engine/server_identity/"
+      ],
+      "v5_candidates": [],
+      "required_behavior": "License, lease, identity, expiry and startup modes; no bypass.",
+      "reference_tests": [
+        "tests/server_license_tests.cpp",
+        "tests/server_lease_tests.cpp",
+        "tests/server_identity_tests.cpp"
+      ],
+      "status": "OPEN"
+    },
+    {
+      "id": "authentication",
+      "strategy": "KEEP",
+      "source_paths": [
+        "server_engine/authentication/",
+        "server_engine/server_policy.cpp"
+      ],
+      "v5_candidates": [],
+      "required_behavior": "Provider lifecycle, Entra JWT validation, role/origin policy and deny behavior.",
+      "reference_tests": [
+        "tests/authentication_tests.cpp",
+        "tests/entra_jwt_tests.cpp",
+        "tests/server_policy_tests.cpp"
+      ],
+      "status": "OPEN"
+    },
+    {
+      "id": "communication",
+      "strategy": "KEEP",
+      "source_paths": [
+        "server_engine/communication/",
+        "server_engine/server.cpp"
+      ],
+      "v5_candidates": [],
+      "required_behavior": "TCP and console transport, login, sessions, queue, shutdown, events, subscriptions and request/response schema.",
+      "reference_tests": [
+        "tests/client_session_tests.cpp",
+        "tests/communication_connection_core_tests.cpp",
+        "tests/communication_control_tests.cpp",
+        "tests/communication_protocol_tests.cpp",
+        "tests/communication_regression_tests.cpp",
+        "tests/tcp_json_protocol_tests.cpp"
+      ],
+      "status": "OPEN"
+    },
+    {
+      "id": "project-configuration",
+      "strategy": "REFACTOR",
+      "source_paths": [
+        "server_engine/project/project_configuration_loader.cpp",
+        "server_engine/project/project_configuration_manifest.cpp",
+        "server_engine/project/project_configuration_manifest_store.cpp",
+        "server_engine/project/preprocessor_configuration.hpp"
+      ],
+      "v5_candidates": [
+        "labs/project-configuration-01/",
+        "server_engine/project/project_configuration.hpp",
+        "server_engine/project/project_configuration.cpp",
+        "server_engine/project/project_configuration_loader.hpp",
+        "server_engine/project/project_configuration_loader.cpp",
+        "server_engine/project/project_configuration_document.hpp",
+        "server_engine/project/project_path.hpp",
+        "server_engine/project/project_path.cpp",
+        "server_engine/project/preprocessor_configuration.hpp",
+        "tests/project/",
+        "tests/project_runtime_configuration_tests.cpp"
+      ],
+      "required_behavior": "Hierarchy and ordering, include directories, assign, duplicate/cycle/depth failures, task configuration and artifact policy.",
+      "reference_tests": [
+        "tests/frontend_regression_tests.cpp",
+        "tests/project_runtime_configuration_tests.cpp"
+      ],
+      "status": "OPEN",
+      "project_configuration_evidence": "Production composition candidate; ordered schema, declaration tree, file identity and separate runtime locator loading; native and real-project validation required."
+    },
+    {
+      "id": "source-acquisition",
+      "strategy": "REFACTOR",
+      "source_paths": [
+        "server_engine/project/file/",
+        "server_engine/project/frontend/source_discovery.cpp",
+        "server_engine/filesystem_path.cpp"
+      ],
+      "v5_candidates": [
+        "compiler/source/",
+        "labs/source-token-01/",
+        "server_engine/project/file/source_snapshot.hpp",
+        "server_engine/project/file/source_snapshot.cpp",
+        "server_engine/project/file/file_id.hpp",
+        "server_engine/project/file/file_kind.hpp"
+      ],
+      "required_behavior": "File identities, canonical paths, acquisition snapshot, deterministic source failures and topology.",
+      "reference_tests": [
+        "tests/frontend_regression_tests.cpp"
+      ],
+      "status": "OPEN",
+      "project_configuration_evidence": "Fresh snapshot acquisition for configuration/Assign; full source-store integration pending."
+    },
+    {
+      "id": "lexer",
+      "strategy": "REFACTOR",
+      "source_paths": [
+        "server_engine/project/frontend/lexer.cpp",
+        "server_engine/project/frontend/lexical_generation.cpp",
+        "server_engine/project/frontend/lexical_symbols_v2.cpp"
+      ],
+      "v5_candidates": [
+        "labs/source-token-01/"
+      ],
+      "required_behavior": "All lexical kinds, numbers, strings, comments, source positions, rejection ranges.",
+      "reference_tests": [
+        "tests/frontend_regression_tests.cpp",
+        "tests/scalar_type_names_regressions.inc"
+      ],
+      "status": "OPEN"
+    },
+    {
+      "id": "preprocessor",
+      "strategy": "REFACTOR",
+      "source_paths": [
+        "server_engine/project/frontend/preprocessor_v2.cpp",
+        "server_engine/project/frontend/prepared_include_v2.cpp",
+        "server_engine/project/preprocessor/",
+        "server_engine/project/frontend/directive_executor.cpp",
+        "server_engine/project/frontend/directive_decoder.cpp"
+      ],
+      "v5_candidates": [
+        "labs/contextual-preprocessor-01/",
+        "labs/frontend-preparation-01/"
+      ],
+      "required_behavior": "Macro expansion, includes, conditionals, predefined policy, root isolation and provenance.",
+      "reference_tests": [
+        "tests/frontend_regression_tests.cpp"
+      ],
+      "status": "OPEN"
+    },
+    {
+      "id": "header-parser",
+      "strategy": "REFACTOR",
+      "source_paths": [
+        "server_engine/project/parser/header_parser_v2.cpp",
+        "server_engine/project/parser/header_templates_v2.inc",
+        "server_engine/project/parser/header_parser_v2.hpp",
+        "server_engine/project/parser/enum_constants.hpp"
+      ],
+      "v5_candidates": [
+        "labs/type-compiler-01/"
+      ],
+      "required_behavior": "Full supported grammar, scoped identity, nominal aliases, enum, templates, operators, forward declarations, declarators, semantic diagnostics.",
+      "reference_tests": [
+        "tests/frontend_regression_tests.cpp",
+        "tests/header_template_regressions.inc",
+        "tests/header_support_matrix_20261111.inc",
+        "tests/header_record_index_tests.cpp",
+        "tests/header_v2_differential_02.inc"
+      ],
+      "status": "OPEN"
+    },
+    {
+      "id": "construction",
+      "strategy": "REDESIGN",
+      "source_paths": [
+        "server_engine/project/parser/header_parser_v2.cpp",
+        "server_engine/project/graph/constructor_defaults.hpp",
+        "server_engine/project/graph/construction_value.hpp",
+        "server_engine/project/construction/"
+      ],
+      "v5_candidates": [
+        "labs/semantic-model-01/",
+        "labs/physical-model-01/"
+      ],
+      "required_behavior": "Constructor default precedence, relative/nested binding, order, arrays, literal conversion, repeated default programs.",
+      "reference_tests": [
+        "tests/header_v2_semantic_contract_cases.hpp",
+        "tests/header_literals_static_regressions.inc",
+        "tests/frontend_regression_tests.cpp",
+        "tests/header_binding_index_tests.cpp"
+      ],
+      "status": "OPEN"
+    },
+    {
+      "id": "source-parser",
+      "strategy": "REFACTOR",
+      "source_paths": [
+        "server_engine/project/parser/source_parser_v2.cpp",
+        "server_engine/project/parser/source_endpoint_resolver.hpp",
+        "server_engine/project/parser/parser.cpp"
+      ],
+      "v5_candidates": [],
+      "required_behavior": "Object declarations, source assignments, default/explicit bindings, endpoint resolution, cross-root order, diagnostics.",
+      "reference_tests": [
+        "tests/frontend_regression_tests.cpp",
+        "tests/header_template_regressions.inc"
+      ],
+      "status": "OPEN"
+    },
+    {
+      "id": "identity",
+      "strategy": "REFACTOR",
+      "source_paths": [
+        "server_engine/project/semantic/",
+        "server_engine/project/string/",
+        "server_engine/project/project_identity.hpp"
+      ],
+      "v5_candidates": [
+        "labs/semantic-model-01/"
+      ],
+      "required_behavior": "WHO hierarchy, WHERE, alias/type identities, repeated and forward declarations, deterministic ordering and agreed stability.",
+      "reference_tests": [
+        "tests/header_v2_differential_02.inc",
+        "tests/compiled_project_tests.cpp"
+      ],
+      "status": "OPEN"
+    },
+    {
+      "id": "graph",
+      "strategy": "REDESIGN",
+      "source_paths": [
+        "server_engine/project/graph/"
+      ],
+      "v5_candidates": [
+        "labs/semantic-model-01/",
+        "labs/structural-index-01/"
+      ],
+      "required_behavior": "Every type/member/base/object/initialization/link and endpoint query, including order, exceptions, reverse index and provenance.",
+      "reference_tests": [
+        "tests/compiled_project_tests.cpp",
+        "tests/frontend_regression_tests.cpp",
+        "tests/header_binding_index_tests.cpp"
+      ],
+      "status": "OPEN"
+    },
+    {
+      "id": "assign",
+      "strategy": "REFACTOR",
+      "source_paths": [
+        "server_engine/project/assign/"
+      ],
+      "v5_candidates": [
+        "server_engine/project/project_configuration.hpp",
+        "server_engine/project/project_configuration.cpp",
+        "tests/project/"
+      ],
+      "required_behavior": "Assign inputs, mapping, validation, source location and persisted semantics.",
+      "reference_tests": [
+        "tests/database_tests.cpp",
+        "tests/frontend_regression_tests.cpp"
+      ],
+      "status": "OPEN",
+      "project_configuration_evidence": "Assign parsing and ranges into owned source snapshots; persisted Studio data integration pending."
+    },
+    {
+      "id": "source-map",
+      "strategy": "REFACTOR",
+      "source_paths": [
+        "server_engine/project/source/",
+        "server_engine/project/file/"
+      ],
+      "v5_candidates": [],
+      "required_behavior": "Physical source, contribution, dependencies, save/query ownership, diagnostics and topology.",
+      "reference_tests": [
+        "tests/source_map_tests.cpp",
+        "tests/source_save_tests.cpp"
+      ],
+      "status": "OPEN"
+    },
+    {
+      "id": "abi",
+      "strategy": "REFACTOR",
+      "source_paths": [
+        "server_engine/project/abi/",
+        "server_engine/project/runtime/runtime_layout.cpp",
+        "server_engine/project/shm/shm_layout.cpp"
+      ],
+      "v5_candidates": [
+        "labs/abi-shm-01/"
+      ],
+      "required_behavior": "Native ABI, size/alignment/nonvirtual extent/empty bases, arrays, unions, polymorphic layout, pointer/ref offsets.",
+      "reference_tests": [
+        "tests/msvc_class_abi_oracle.cpp",
+        "tests/run_msvc_class_abi_oracle.ps1",
+        "tests/frontend_regression_tests.cpp"
+      ],
+      "status": "OPEN"
+    },
+    {
+      "id": "physical",
+      "strategy": "REDESIGN",
+      "source_paths": [
+        "server_engine/project/shm/shm_type_batch.cpp",
+        "server_engine/project/shm/shm_runtime_v2.cpp",
+        "server_engine/project/runtime/"
+      ],
+      "v5_candidates": [
+        "labs/physical-model-01/",
+        "labs/physical-region-01/"
+      ],
+      "required_behavior": "Physical preparation, all default and explicit writes/bindings, direct path, checked sizes, deterministic region ownership.",
+      "reference_tests": [
+        "tests/compiled_project_tests.cpp",
+        "tests/fixed_shared_memory_tests.cpp",
+        "tests/msvc_class_abi_oracle.cpp"
+      ],
+      "status": "OPEN"
+    },
+    {
+      "id": "persistence",
+      "strategy": "REDESIGN",
+      "source_paths": [
+        "server_engine/project/persistence/",
+        "server_engine/read_only_file_mapping.cpp",
+        "server_engine/writable_file_mapping.cpp"
+      ],
+      "v5_candidates": [
+        "labs/persisted-format-01/"
+      ],
+      "required_behavior": "Full semantic data, paired generation, integrity, corruption/truncation checks, atomic activation, agreed external format compatibility.",
+      "reference_tests": [
+        "tests/compiled_project_tests.cpp",
+        "tests/database_tests.cpp",
+        "tests/source_save_tests.cpp",
+        "tests/crc64_tests.cpp",
+        "tests/load_artifact_validation.py"
+      ],
+      "status": "OPEN"
+    },
+    {
+      "id": "publish",
+      "strategy": "REFACTOR",
+      "source_paths": [
+        "server_engine/project/project_publish.cpp",
+        "server_engine/project/project_full_construction.cpp",
+        "server_engine/project/project_lifecycle_context.hpp"
+      ],
+      "v5_candidates": [],
+      "required_behavior": "Full fresh PUBLISH, no stale partial publication, complete pipeline timing and failure cleanup.",
+      "reference_tests": [
+        "tests/compiled_project_tests.cpp",
+        "tests/frontend_regression_tests.cpp",
+        "tests/load_artifact_validation.py"
+      ],
+      "status": "OPEN"
+    },
+    {
+      "id": "load-unload",
+      "strategy": "REFACTOR",
+      "source_paths": [
+        "server_engine/project/project_load.cpp",
+        "server_engine/project/project.cpp",
+        "server_engine/server.cpp",
+        "server_engine/unload_heap_optimization.hpp"
+      ],
+      "v5_candidates": [
+        "labs/memory-architecture-01/"
+      ],
+      "required_behavior": "LOAD without source, active project lifecycle, mapping/task/subscription cleanup, listener and existing sessions survive, memory drift.",
+      "reference_tests": [
+        "tests/unload_heap_optimization_tests.cpp",
+        "tests/load_artifact_validation.py",
+        "tests/communication_regression_tests.cpp",
+        "tests/task_lifecycle_integration.cpp"
+      ],
+      "status": "OPEN"
+    },
+    {
+      "id": "build-rebuild",
+      "strategy": "SCOPE_DECISION",
+      "source_paths": [
+        "server_engine/project/project_build.cpp",
+        "server_engine/project/project_rebuild.cpp",
+        "server_engine/project/graph/graph_delta.cpp"
+      ],
+      "v5_candidates": [],
+      "required_behavior": "Earlier V5 scope deferred incremental BUILD/REBUILD. Reconcile full-functionality request explicitly; no silent removal.",
+      "reference_tests": [
+        "tests/compiled_project_tests.cpp",
+        "tests/frontend_regression_tests.cpp"
+      ],
+      "status": "SCOPE_REVIEW"
+    },
+    {
+      "id": "query",
+      "strategy": "REFACTOR",
+      "source_paths": [
+        "server_engine/project/runtime/runtime_query.hpp",
+        "server_engine/project/runtime/runtime_query.cpp",
+        "server_engine/project/project.hpp"
+      ],
+      "v5_candidates": [
+        "labs/structural-index-01/"
+      ],
+      "required_behavior": "Object/type/link/value queries, filters, ordering, conversion, errors and mutation contract.",
+      "reference_tests": [
+        "tests/tcp_json_protocol_tests.cpp",
+        "tests/compiled_project_tests.cpp",
+        "tests/header_binding_index_tests.cpp"
+      ],
+      "status": "OPEN"
+    },
+    {
+      "id": "ic",
+      "strategy": "REFACTOR",
+      "source_paths": [
+        "server_engine/project/ic/",
+        "server_engine/project/runtime/runtime_ic.hpp",
+        "server_engine/project/runtime/runtime_ic.cpp"
+      ],
+      "v5_candidates": [
+        "server_engine/project/project_configuration_loader.hpp",
+        "server_engine/project/project_configuration_loader.cpp",
+        "tests/project_runtime_configuration_tests.cpp"
+      ],
+      "required_behavior": "Snapshot/reset/delete/list IC, options, integrity and runtime value semantics.",
+      "reference_tests": [
+        "tests/ic_catalog_tests.cpp",
+        "tests/tcp_json_protocol_tests.cpp"
+      ],
+      "status": "OPEN",
+      "project_configuration_evidence": "IC resource locator only; IC operations/codec/catalog pending."
+    },
+    {
+      "id": "runtime",
+      "strategy": "REDESIGN",
+      "source_paths": [
+        "server_engine/project/runtime/",
+        "server_engine/project/shm/",
+        "server_engine/fixed_shared_memory.cpp"
+      ],
+      "v5_candidates": [
+        "labs/abi-shm-01/",
+        "labs/physical-region-01/"
+      ],
+      "required_behavior": "Mapped native runtime, SHM base, object bindings, value and reference semantics, system state, RUN/FREEZE/STEP.",
+      "reference_tests": [
+        "tests/fixed_shared_memory_tests.cpp",
+        "tests/compiled_project_tests.cpp",
+        "tests/task_runtime_tests.cpp"
+      ],
+      "status": "OPEN"
+    },
+    {
+      "id": "tasks",
+      "strategy": "REFACTOR",
+      "source_paths": [
+        "server_engine/project/task/",
+        "simtask/",
+        "server_engine/server.cpp"
+      ],
+      "v5_candidates": [
+        "server_engine/project/task/task_configuration.hpp",
+        "server_engine/project/task/task_configuration.cpp",
+        "tests/task_configuration_tests.cpp",
+        "tests/task_config_02_negative_tests.cpp"
+      ],
+      "required_behavior": "External task ABI, load/unload/run/kill/start controls, timing/scheduling/dependencies, barrier and FREEZE, failure cleanup, typed APIs.",
+      "reference_tests": [
+        "tests/task_configuration_tests.cpp",
+        "tests/task_config_02_negative_tests.cpp",
+        "tests/task_runtime_tests.cpp",
+        "tests/task_runtime_shm_tests.cpp",
+        "tests/task_e2e_tests.cpp",
+        "tests/task_individual_control_tests.cpp",
+        "tests/task_lifecycle_integration.cpp",
+        "tests/task_cleanup_regression_tests.cpp",
+        "tests/task_perf52_tests.cpp",
+        "tests/simtask_typed_api_tests.cpp",
+        "tests/task_compact_catalog_tests.cpp",
+        "tests/task_runtime_table_layout_tests.cpp"
+      ],
+      "status": "OPEN",
+      "project_configuration_evidence": "Task configuration/schedule validation only; native execution, ABI, scheduling and lifecycle pending."
+    },
+    {
+      "id": "external-artifacts",
+      "strategy": "SCOPE_DECISION",
+      "source_paths": [
+        "server_engine/project/persistence/",
+        "simtask/"
+      ],
+      "v5_candidates": [],
+      "required_behavior": "V4 binary-format compatibility was excluded in V5-00; identify external consumers and approve migration explicitly.",
+      "reference_tests": [
+        "tests/compiled_project_tests.cpp",
+        "tests/simtask_typed_api_tests.cpp"
+      ],
+      "status": "SCOPE_REVIEW"
+    }
+  ]
+}

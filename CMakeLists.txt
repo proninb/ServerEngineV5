@@ -1,0 +1,46 @@
+cmake_minimum_required(VERSION 3.25)
+project(ServerEngineV5 VERSION 5.0.0 LANGUAGES CXX)
+
+# One root build for production components. Labs remain separate experiments.
+option(BUILD_TESTING "Build ServerEngineV5 regression executables" ON)
+include(cmake/ServerEngineSources.cmake)
+
+# No production server target yet: the Server lifecycle/entrypoint is not
+# implemented. Do not manufacture a stub ServerEngineV5.exe or link V4.
+# When the real server target is introduced, attach the same internal sources
+# with v5_add_project_configuration(ServerEngineV5).
+
+if(BUILD_TESTING)
+    enable_testing()
+    add_executable(v5_diagnostic_contract
+        tests/diagnostics/diagnostic_contract.cpp)
+    v5_add_diagnostics(v5_diagnostic_contract)
+    v5_configure_executable(v5_diagnostic_contract)
+    add_test(NAME v5_diagnostic_contract COMMAND v5_diagnostic_contract)
+
+    add_executable(v5_core_contract tests/core/core_contract.cpp)
+    v5_add_core_foundation(v5_core_contract)
+    v5_configure_executable(v5_core_contract)
+    add_test(NAME v5_core_contract COMMAND v5_core_contract)
+
+    # Exact V4 regression source, now compiled only against V5 source files.
+    add_executable(v5_server_configuration tests/server_configuration_tests.cpp)
+    v5_add_core_foundation(v5_server_configuration)
+    v5_configure_executable(v5_server_configuration)
+    file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/tests/server-configuration")
+    add_test(NAME v5_server_configuration COMMAND v5_server_configuration)
+    set_tests_properties(v5_server_configuration PROPERTIES
+        WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/tests/server-configuration")
+    # Project configuration and original runtime/Task schema regressions.
+    add_executable(v5_project_contract tests/project/project_contract.cpp)
+    add_executable(v5_project_runtime_configuration tests/project_runtime_configuration_tests.cpp)
+    add_executable(v5_task_configuration tests/task_configuration_tests.cpp)
+    add_executable(v5_task_configuration_negative tests/task_config_02_negative_tests.cpp)
+    foreach(target IN ITEMS v5_project_contract v5_project_runtime_configuration v5_task_configuration v5_task_configuration_negative)
+        v5_add_project_configuration(${target})
+        v5_configure_executable(${target})
+        file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/tests/${target}")
+        add_test(NAME ${target} COMMAND ${target})
+        set_tests_properties(${target} PROPERTIES WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/tests/${target}")
+    endforeach()
+endif()

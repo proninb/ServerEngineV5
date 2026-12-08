@@ -1,0 +1,26 @@
+{
+  "schema": 1,
+  "reference_commit": "90405b3fb7d2539a2db8a2650946803bd63d495f",
+  "git_blobs": {
+    "server_engine/configuration/server_configuration.hpp": "146eeddf2743599fccad98ce68a92e5b0d047ca5",
+    "server_engine/configuration/server_configuration_loader.cpp": "7288815253e617dd61ba0d5eb808fdd1878e2a27",
+    "server_engine/configuration/server_configuration_loader.hpp": "e1f840634c909cd91308c879933a132246a71489",
+    "server_engine/filesystem_path.cpp": "66c064f18ee9a66e293aaff9cda9885b11a10062",
+    "server_engine/filesystem_path.hpp": "dc298e4b30d83064b345c66b76c632d3a92a5c46",
+    "server_engine/json/json.hpp": "9d1a6efa813c9352307b1b3b328883590ae8695d",
+    "server_engine/json/json_ascii.hpp": "aedd63611a70d25fb1b1f653ccc2ff02abd030e4",
+    "server_engine/json/json_buffer.hpp": "29778aa65b12b2eef6ae75d41bf4081bdcf87b8a",
+    "server_engine/json/json_escape.hpp": "71e80e0d4c884ad0eb839e0fb0574ed912f81616",
+    "server_engine/json/json_parser.cpp": "f3645e7f7812ac51ed5648e9d2c162c0fcf27b66",
+    "server_engine/json/json_parser.hpp": "68cda4758d127920edf6ccc28bf34517b293df28",
+    "server_engine/json/json_unicode.hpp": "a82754111c083cb4c9461b3c47cee9e4070e24f5",
+    "server_engine/json/json_value.hpp": "b614d701e0037404cdfdd705ec10aa62dcacdc43",
+    "server_engine/json/json_writer.hpp": "e2cf929bd48056fc3d33c28bc662c6ecdee4a8ec",
+    "server_engine/server_mode.hpp": "4dc2c649995c930d2c6b86f296d34692e4c82ec2",
+    "server_engine/server_state.hpp": "1751cab8c48145fbc1b3421b53892ea882316ccd",
+    "server_engine/server_status.hpp": "15aba8037e27551791a319d69921ba04fb6b2990",
+    "server_engine/shared_memory_name.hpp": "9a6c88f23d04e3e9bb057f77bf1a4186b83dfd7a",
+    "tests/server_configuration_tests.cpp": "1eb1843dc93627d860bc72869d95fcd9726e50ab"
+  },
+  "policy": "KEEP unchanged source; no V4 build or runtime dependency"
+}
