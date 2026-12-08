@@ -58,6 +58,7 @@ private:
     // the slot vector grows; moving the configuration transfers ownership.
     std::vector<std::unique_ptr<const std::string>> snapshots;
     bool frontend_prepared = false;
+    bool contextual_prepared = false;
     std::vector<project_tree_node> nodes;
     std::vector<project_input_edge> relations;
     std::vector<file_id> header_roots, source_roots, assign_roots;
@@ -67,6 +68,7 @@ private:
     bool prepared = false;
     friend class project_composer;
     friend class frontend_builder;
+    friend class contextual_builder;
     friend server_status prepare_project_assigns(project_configuration&, operation_id, diagnostic_collection&);
 };
 // Composes without reading Header/Source/Assign bodies or loading Tasks/IC.
