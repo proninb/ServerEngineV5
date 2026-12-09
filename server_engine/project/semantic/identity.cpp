@@ -14,7 +14,7 @@ std::uint64_t identity_space::hash_key(identity_ref parent,string_id name,identi
 bool identity_space::contains(identity_ref id) const noexcept {
     if(!id)return false;
     if(id.slot()==1)return id==root();
-    return id.slot()<=size()&&kinds[id.slot()-2]==id.kind();
+    return id.slot()<=size()&&kind_at(id.slot()-2)==id.kind();
 }
 bool identity_space::record(identity_ref id,identity_record& out) const noexcept {
     out={};if(!contains(id))return false;
@@ -23,10 +23,10 @@ bool identity_space::record(identity_ref id,identity_record& out) const noexcept
 }
 identity_ref identity_space::at_slot(std::uint32_t slot) const noexcept {
     if(slot==1)return root();
-    return slot>=2&&slot<=size()?identity_ref::make(slot,kinds[slot-2]):identity_ref{};
+    return slot>=2&&slot<=size()?identity_ref::make(slot,kind_at(slot-2)):identity_ref{};
 }
 std::size_t identity_space::storage_bytes() const noexcept {
-    return records.capacity()*sizeof(identity_record)+kinds.capacity()*sizeof(identity_kind)+index.capacity()*sizeof(identity_slot);
+    return records.capacity()*sizeof(identity_record)+flags.capacity()*sizeof(std::uint8_t)+index.capacity()*sizeof(identity_slot);
 }
 identity_space::probe_result identity_space::probe(identity_ref parent,string_id name,identity_kind kind,std::uint64_t hash) const noexcept {
     if(index.empty())return {{},0};
@@ -46,17 +46,31 @@ bool identity_space::grow_index() noexcept {
         std::vector<identity_slot> next(index.empty()?8:index.size()*2);
         const auto mask=next.size()-1;
         for(std::size_t i=0;i<records.size();++i) {
-            const auto& r=records[i]; const auto hash=hash_key(r.parent,r.name,kinds[i]);
+            const auto& r=records[i]; const auto hash=hash_key(r.parent,r.name,kind_at(i));
             auto pos=static_cast<std::size_t>(hash)&mask;
             while(next[pos].id)pos=(pos+1)&mask;
-            next[pos]={fingerprint(hash),identity_ref::make(static_cast<std::uint32_t>(i+2),kinds[i])};
+            next[pos]={fingerprint(hash),identity_ref::make(static_cast<std::uint32_t>(i+2),kind_at(i))};
         }
         index.swap(next);return true;
     }catch(...){return false;}
 }
 identity_ref identity_space::find(identity_ref parent,string_id name,identity_kind kind) const noexcept {
-    if(!contains(parent)||!strings.contains(name)||!declaration_kind(kind))return {};
+    if(!contains(parent)||!strings.contains(name)||!declaration_kind(kind)||!has_child_kind(parent,kind))return {};
     return probe(parent,name,kind,hash_key(parent,name,kind)).id;
+}
+identity_ref identity_space::find_visible(identity_ref from,string_id name,identity_kind kind,
+    std::uint64_t* scopes,std::uint64_t* table_probes) const noexcept {
+    if(!contains(from)||!strings.contains(name)||!declaration_kind(kind))return {};
+    for(auto current=from;current;){
+        if(scopes)++*scopes;
+        if(has_child_kind(current,kind)){
+            if(table_probes)++*table_probes;
+            if(const auto found=probe(current,name,kind,hash_key(current,name,kind)).id)return found;
+        }
+        if(current==root())break;
+        current=records[current.slot()-2].parent;
+    }
+    return {};
 }
 server_status identity_space::resolve(identity_ref parent,string_id name,identity_kind kind,identity_ref& out) noexcept {
     out={};
@@ -68,9 +82,11 @@ server_status identity_space::resolve(identity_ref parent,string_id name,identit
     if(index.empty()||records.size()>=index.size()/2){if(!grow_index())return server_status::io_error;pos=probe(parent,name,kind,hash).position;}
     try {
         records.push_back({parent,name});
-        try{kinds.push_back(kind);}catch(...){records.pop_back();throw;}
+        try{flags.push_back(static_cast<std::uint8_t>(kind));}catch(...){records.pop_back();throw;}
         out=identity_ref::make(static_cast<std::uint32_t>(size()),kind);
-        index[pos]={fingerprint(hash),out};return server_status::success;
+        index[pos]={fingerprint(hash),out};
+        auto& parent_flags=parent.slot()==1?root_flags:flags[parent.slot()-2];
+        parent_flags|=child_bit(kind);return server_status::success;
     }catch(...){return server_status::io_error;}
 }
 }

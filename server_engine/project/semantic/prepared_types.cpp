@@ -49,7 +49,12 @@ std::span<const semantic_member> prepared_types::members(identity_ref id) const 
 std::span<const semantic_base> prepared_types::bases(identity_ref id) const noexcept{const auto* r=find(id);return r?range(parents,r->bases):std::span<const semantic_base>{};}
 std::span<const semantic_instruction> prepared_types::program(identity_ref id) const noexcept{const auto* r=find(id);return r?range(instructions,r->program):std::span<const semantic_instruction>{};}
 semantic_value prepared_types::construction(identity_ref id,std::uint32_t local) const noexcept{const auto p=program(id);const auto it=std::lower_bound(p.begin(),p.end(),local,[](const auto& op,auto x){return op.member<x;});return it!=p.end()&&it->member==local?it->value:semantic_value{};}
-std::uint32_t prepared_types::find_member(identity_ref id,string_id name) const noexcept{const auto* r=find(id);if(!r||!name)return no_member;const auto p=range(member_index,r->members);const auto it=std::lower_bound(p.begin(),p.end(),name.value(),[](const auto& m,auto n){return m.name<n;});return it!=p.end()&&it->name==name.value()?it->local:no_member;}
+std::uint32_t prepared_types::find_member(identity_ref id,string_id name) const noexcept{const auto* r=find(id);std::uint32_t local=no_member;if(r)(void)lookup_member(*r,name,local);return local;}
+const semantic_member* prepared_types::lookup_member(const semantic_named_type& record,string_id name,std::uint32_t& local) const noexcept{
+    local=no_member;if(!name)return nullptr;const auto p=range(member_index,record.members);const auto it=std::lower_bound(p.begin(),p.end(),name.value(),[](const auto& m,auto n){return m.name<n;});
+    if(it==p.end()||it->name!=name.value()||it->local>=record.members.count)return nullptr;local=it->local;return &fields[record.members.begin+local];
+}
+std::span<const semantic_base> prepared_types::bases(const semantic_named_type& record) const noexcept{return range(parents,record.bases);}
 server_status prepared_types::append_type(semantic_named_type r) noexcept{
     try{if(!reserve_append(records,1))return fail;if(r.who.slot()>=locations.size())locations.resize(static_cast<std::size_t>(r.who.slot())+1);records.push_back(r);locations[r.who.slot()]=static_cast<std::uint32_t>(records.size());return ok;}catch(...){return fail;}
 }

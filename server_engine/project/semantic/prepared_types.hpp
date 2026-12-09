@@ -65,6 +65,9 @@ public:
     [[nodiscard]] std::span<const semantic_instruction> program(identity_ref) const noexcept;
     [[nodiscard]] semantic_value construction(identity_ref,std::uint32_t local) const noexcept;
     [[nodiscard]] std::uint32_t find_member(identity_ref,string_id) const noexcept;
+    // Borrowed descriptor from find(); no mutation between lookup and use.
+    [[nodiscard]] const semantic_member* lookup_member(const semantic_named_type&,string_id,std::uint32_t& local) const noexcept;
+    [[nodiscard]] std::span<const semantic_base> bases(const semantic_named_type&) const noexcept;
     static constexpr std::uint32_t no_member=0xffffffffu;
     [[nodiscard]] server_status declare_record(identity_ref,semantic_record_kind) noexcept;
     [[nodiscard]] server_status define_scalar(identity_ref,semantic_intrinsic,bool nominal) noexcept;

@@ -11,6 +11,14 @@ struct frontend_occurrence final {
     file_id file;
     std::uint32_t parent=no_project_node; // occurrence index, not physical file ID
     source_range include_site{};
+    std::uint32_t first_event=no_project_node, end_event=no_project_node;
+};
+// Ordered PP boundary tape. Only Header occurrences participate. The existing
+// run/occurrence catalog is the authority for the already evaluated once state.
+enum class frontend_reuse_kind : std::uint8_t {begin,end,include,macro_write};
+struct frontend_reuse_event final {
+    std::uint32_t run,occurrence,value;
+    frontend_reuse_kind kind;
 };
 struct frontend_token_run final {
     std::uint32_t occurrence, begin, end, source_base;
@@ -35,12 +43,14 @@ public:
     [[nodiscard]] std::span<const frontend_occurrence> occurrences() const noexcept {return occurrence_list;}
     [[nodiscard]] std::span<const frontend_token_run> runs() const noexcept {return run_list;}
     [[nodiscard]] std::span<const frontend_substitution> substitutions() const noexcept {return substitution_list;}
+    [[nodiscard]] std::span<const frontend_reuse_event> reuse_events() const noexcept {return event_list;}
     [[nodiscard]] const frontend_contextual_metrics& metrics() const noexcept {return profile;}
 private:
     std::vector<frontend_root> root_list;
     std::vector<frontend_occurrence> occurrence_list;
     std::vector<frontend_token_run> run_list;
     std::vector<frontend_substitution> substitution_list;
+    std::vector<frontend_reuse_event> event_list;
     frontend_contextual_metrics profile;
     friend class contextual_builder;
 };
@@ -61,12 +71,28 @@ public:
     frontend_token_cursor(const project_configuration&,const frontend_physical&,const frontend_contextual&,const frontend_root&) noexcept;
     [[nodiscard]] bool next(frontend_semantic_token&) noexcept;
     [[nodiscard]] bool valid() const noexcept {return good;}
+    using reuse_callback=server_status(*)(void*,const frontend_reuse_event&,bool&) noexcept;
+    void configure_reuse(void* context,reuse_callback callback) noexcept {reuse_context=context;reuse=callback;}
+    [[nodiscard]] server_status reuse_status() const noexcept {return event_status;}
 private:
     const project_configuration& cfg;
     const frontend_physical& physical;
     const frontend_contextual& contextual;
     std::size_t run=0, stop=0, word=0;
     std::uint32_t base=0;
+    // Borrow only the current immutable run. Catalog and snapshot lookup occur
+    // at run entry, not for every token. No new token stream or allocation.
+    std::span<const std::uint32_t> run_words;
+    std::string_view run_bytes,run_replacement;
+    file_id run_file;
+    std::uint32_t run_occurrence=no_project_node;
+    std::size_t run_end=0;
+    bool substituted=false;
     bool started=false,good=true;
+    std::size_t event=0,event_stop=0;
+    void* reuse_context=nullptr;
+    reuse_callback reuse=nullptr;
+    server_status event_status=server_status::success;
+    bool dispatch_events() noexcept;
 };
 }

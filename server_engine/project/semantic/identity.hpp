@@ -36,6 +36,10 @@ public:
     [[nodiscard]] identity_ref root() const noexcept{return identity_ref::make(1,identity_kind::root);}
     [[nodiscard]] server_status resolve(identity_ref,string_id,identity_kind,identity_ref&) noexcept;
     [[nodiscard]] identity_ref find(identity_ref,string_id,identity_kind) const noexcept;
+    // Resolve visibility through the immutable parent chain. Empty kind masks
+    // avoid impossible hash probes; declaration order and nearest match are unchanged.
+    [[nodiscard]] identity_ref find_visible(identity_ref,string_id,identity_kind,
+        std::uint64_t* scopes=nullptr,std::uint64_t* table_probes=nullptr) const noexcept;
     [[nodiscard]] bool contains(identity_ref) const noexcept;
     [[nodiscard]] bool record(identity_ref,identity_record&) const noexcept;
     [[nodiscard]] identity_ref at_slot(std::uint32_t) const noexcept;
@@ -50,7 +54,13 @@ private:
     [[nodiscard]] bool grow_index() noexcept;
     const string_table& strings;
     std::vector<identity_record> records;
-    std::vector<identity_kind> kinds;
+    // Low two bits retain the identity kind; high bits indicate existing children
+    // of each kind. Append-only WHO domain, updated after successful insertion.
+    std::vector<std::uint8_t> flags;
+    std::uint8_t root_flags=0;
+    [[nodiscard]] identity_kind kind_at(std::size_t i) const noexcept {return static_cast<identity_kind>(flags[i]&3u);}
+    [[nodiscard]] static constexpr std::uint8_t child_bit(identity_kind k) noexcept {return static_cast<std::uint8_t>(1u<<(2u+static_cast<unsigned>(k)));}
+    [[nodiscard]] bool has_child_kind(identity_ref p,identity_kind k) const noexcept {return ((p.slot()==1?root_flags:flags[p.slot()-2])&child_bit(k))!=0;}
     std::vector<identity_slot> index;
 };
 }
