@@ -106,6 +106,28 @@ void structural_census(const fs::path& manifest){
 // External sampling only; no timers or probes inside parser hot loops.
 void cpu_loop(const fs::path& manifest){frontend f(manifest,8);std::cout<<"CPU_HEADER_LOOP_BEGIN rounds=8\n"<<std::flush;for(unsigned i=0;i<8;++i){std::unique_ptr<header_compilation> m;require_stage(compile_headers(f.c,f.p,f.f,op,f.d,m),f.d,"CPU Header compilation");require(bool(m),"CPU candidate");}std::cout<<"CPU_HEADER_LOOP_END rounds=8\n";}
 
+// Diagnostic driver only. No timing calls or changes inside the compiler.
+void cpu_phases(const fs::path& manifest){
+    using clock=std::chrono::steady_clock;
+    const auto utc=[](){return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::system_clock::now().time_since_epoch()).count();};
+    frontend f(manifest,8);
+    for(unsigned i=0;i<8;++i){
+        std::unique_ptr<header_compilation> m;
+        const auto compile_utc=utc();const auto begin=clock::now();
+        const auto status=compile_headers(f.c,f.p,f.f,op,f.d,m);
+        const auto compiled=clock::now();const auto compile_end_utc=utc();
+        require_stage(status,f.d,"CPU Header compilation");require(bool(m),"CPU candidate");
+        const auto destroy_utc=utc();const auto destroy_begin=clock::now();
+        m.reset();
+        const auto destroyed=clock::now();const auto destroy_end_utc=utc();
+        std::cout<<"CPU_HEADER_PHASE round="<<i<<" compile_ms="<<std::chrono::duration<double,std::milli>(compiled-begin).count()
+                 <<" destroy_ms="<<std::chrono::duration<double,std::milli>(destroyed-destroy_begin).count()
+                 <<" compile_begin_utc_ns="<<compile_utc<<" compile_end_utc_ns="<<compile_end_utc
+                 <<" destroy_begin_utc_ns="<<destroy_utc<<" destroy_end_utc_ns="<<destroy_end_utc<<'\n'<<std::flush;
+    }
+    std::cout<<"CPU_HEADER_PHASES_PASS rounds=8\n";
+}
+
 void reuse_contract(const fs::path& dir,const fs::path& manifest){
     const auto common=dir/"Common.h",outer=dir/"Outer.h";
     const std::string shared="#pragma once\nstatic bool U_AlwaysActive=true; struct U_BLOCK { bool& Activation=U_AlwaysActive; bool& ParentActivation=U_AlwaysActive; };\n";
@@ -172,10 +194,23 @@ struct Holder { Later& next; int& forward=next.value; Derived d; Part p{d,shared
     auto too_wide=short_b;too_wide.value=8192;require(!semantic_endpoint_ref::pair(short_a,too_wide),"wide pair fallback");
     require(!g->objects.endpoint_type({program[2].static_referent,pair},leaf),"object canonical keys reject inline pairs");
     std::cout<<"HEADER_COMPACT_PATH_CONTRACT_PASS wide=1 inline=1 canonical_separate=1 selective=1\n";
-    auto* previous=g.get();put(dir/"A.h","struct Bad { int& r=missing.x; };\n");put(dir/"B.h","struct Good { int a; };\n");frontend invalid(manifest);
-    require(!succeeded(compile_headers(invalid.c,invalid.p,invalid.f,op,invalid.d,g))&&g.get()==previous,"failed candidate must not replace existing G");require(invalid.d.records().size()==1&&invalid.d.records()[0].detail=="Unknown referent in Header aggregate reference","exact binding diagnostic");
-    put(dir/"B.h","struct LaterError { UNKNOWN a; };\n");frontend precedence(manifest);require(!succeeded(compile_headers(precedence.c,precedence.p,precedence.f,op,precedence.d,g))&&g.get()==previous,"later declaration failure");require(precedence.d.records().size()==1&&precedence.d.records()[0].detail=="Header Parser V2 named type is unknown","V4 declaration-before-binding precedence");
-    std::cout<<"HEADER_DIRECT_SEMANTIC_CONTRACT_PASS direct=3 pending=1 paths=8 candidate_preserved=1\n";
+    shared.reset();put(dir/"A.h","struct Bad { int& r=missing.x; };\n");put(dir/"B.h","struct Good { int a; };\n");frontend invalid(manifest);
+    require(!succeeded(compile_headers(invalid.c,invalid.p,invalid.f,op,invalid.d,g))&&!g,"failed replacement must leave no current G");require(invalid.d.records().size()==1&&invalid.d.records()[0].detail=="Unknown referent in Header aggregate reference","exact binding diagnostic");
+    put(dir/"A.h","struct Corrected { int value; };\n");put(dir/"B.h","");frontend corrected(manifest);
+    require_stage(compile_headers(corrected.c,corrected.p,corrected.f,op,corrected.d,g),corrected.d,"corrected retry");
+    require(g&&g->identities.find(g->identities.root(),g->strings.find("Corrected"),identity_kind::type),"retry publishes current WHO");
+    require(!g->strings.find("Holder")&&!g->strings.find("Bad"),"no previous or failed WHO in retry");
+    put(dir/"A.h","struct Bad { int& r=missing.x; };\n");
+    put(dir/"B.h","struct LaterError { UNKNOWN a; };\n");frontend precedence(manifest);require(!succeeded(compile_headers(precedence.c,precedence.p,precedence.f,op,precedence.d,g))&&!g,"later declaration failure leaves no current G");require(precedence.d.records().size()==1&&precedence.d.records()[0].detail=="Header Parser V2 named type is unknown","V4 declaration-before-binding precedence");
+    put(dir/"A.h","struct Final { int n; };\n");put(dir/"B.h","");frontend final_input(manifest);
+    require_stage(compile_headers(final_input.c,final_input.p,final_input.f,op,final_input.d,g),final_input.d,"second corrected retry");
+    require(g&&g->identities.find(g->identities.root(),g->strings.find("Final"),identity_kind::type),"second retry current WHO");
+    require(!g->strings.find("Corrected")&&!g->strings.find("LaterError"),"only final input remains");
+    std::cout<<"HEADER_DIRECT_SEMANTIC_CONTRACT_PASS direct=3 pending=1 paths=8 candidate_discarded=1\n";
+    put(dir/"A.h","struct Replacement { float n; };\n");frontend replacement(manifest);
+    require_stage(compile_headers(replacement.c,replacement.p,replacement.f,op,replacement.d,g),replacement.d,"successful replacement");
+    require(g&&g->identities.find(g->identities.root(),g->strings.find("Replacement"),identity_kind::type)&&!g->strings.find("Final"),"successful replacement has no old WHO");
+    std::cout<<"HEADER_SINGLE_CURRENT_CONTRACT_PASS failure=2 retry=2 replacement=1 old_who_absent=1\n";
     put(dir/"A.h",R"(struct Leaf { int x; char name[8]; }; struct Batch { Leaf leaf{.x=2}; char text[8]="abc"; int arr[2]{3,4}; Batch(){leaf.name="xyz"; leaf.name[1]=65; text[0]=66; arr[0]=8;} };)");put(dir/"B.h","");
     frontend batch(manifest);std::unique_ptr<header_compilation> bm;require_stage(compile_headers(batch.c,batch.p,batch.f,op,batch.d,bm),batch.d,"direct aggregate/string batch");
     require(bm->aggregate_prepared_values==3&&bm->string_batches==2&&bm->string_byte_values==8,"prepared leaves and byte batch counts");
@@ -189,7 +224,7 @@ struct Holder { Later& next; int& forward=next.value; Derived d; Part p{d,shared
     const auto sw=gm->identities.find(gm->identities.root(),gm->strings.find("S"),identity_kind::type);const auto instructions=gm->path_program(sw);require(instructions.size()==4&&gm->bulk_runs==2&&gm->bulk_values==4,"disjoint bulk runs");
     const auto first_bytes=gm->copy_bytes(instructions[0]),second=gm->copy_bytes(instructions[1]);require(first_bytes.size()==3&&first_bytes[0]==65&&first_bytes[1]==255&&first_bytes[2]==0&&second.size()==1&&second[0]==0,"exact bytes no implicit padding");
     put(dir/"B.h",R"(struct S { char text[16]="A\xFF"; char other[8]=""; int x[2]{1,2}; };)");frontend repeat(manifest);std::unique_ptr<header_compilation> rm;require_stage(compile_headers(repeat.c,repeat.p,repeat.f,op,repeat.d,rm),repeat.d,"bulk repeated definition");require(rm->bulk_expanded_prior==2&&rm->path_program(sw).size()==6,"repeated definition exact leaf comparison");
-    put(dir/"B.h",R"(struct S { char text[16]="B\xFF"; char other[8]=""; int x[2]{1,2}; };)");frontend conflict_bulk(manifest);auto* before=rm.get();require(!succeeded(compile_headers(conflict_bulk.c,conflict_bulk.p,conflict_bulk.f,op,conflict_bulk.d,rm))&&rm.get()==before,"bulk conflict preserves previous candidate");require(conflict_bulk.d.records().size()==1&&conflict_bulk.d.records()[0].detail=="Nested constructor default conflicts with Graph","bulk conflict diagnostic");
+    put(dir/"B.h",R"(struct S { char text[16]="B\xFF"; char other[8]=""; int x[2]{1,2}; };)");frontend conflict_bulk(manifest);require(!succeeded(compile_headers(conflict_bulk.c,conflict_bulk.p,conflict_bulk.f,op,conflict_bulk.d,rm))&&!rm,"bulk conflict leaves no current G");require(conflict_bulk.d.records().size()==1&&conflict_bulk.d.records()[0].detail=="Nested constructor default conflicts with Graph","bulk conflict diagnostic");
     std::cout<<"HEADER_BULK_CONSTRUCTION_CONTRACT_PASS disjoint=1 overlap=1 repeated=1 conflict=1 signed_bytes=1\n";
 
 }
@@ -201,7 +236,7 @@ void contract(){const auto dir=fs::current_path()/"header-compiler-contract";req
     // This is deliberately not valid Source semantics; Header never consumes it.
     put(dir/"S.page","Unknown object;\n");
     frontend f(manifest);std::unique_ptr<header_compilation> m;require(succeeded(compile_headers(f.c,f.p,f.f,op,f.d,m)),"compile headers");require(m&&m->types.size()==6&&m->objects.object_count()==2,"type and static domain counts");auto name=[&](identity_ref scope,std::string_view s,identity_kind k){return m->identities.find(scope,m->strings.find(s),k);};const auto ns=name(m->identities.root(),"N",identity_kind::namespace_scope);const auto data=name(ns,"Data",identity_kind::type);require(bool(data),"Data WHO");const auto fields=m->types.members(data);require(fields.size()==8,"members");require(m->types.construction(data,0).kind==semantic_value_kind::member_binding&&m->types.construction(data,0).operand==2,"forward local binding");require(m->types.construction(data,1).bits()==0x3fb99999a0000000ULL,"Header float rounding");require(m->types.construction(data,2).kind==semantic_value_kind::object_binding,"static binding");require(m->types.construction(data,5).bits()==2,"enum default");const auto* array=m->types.derived(fields[6].type);require(array&&array->extent==6,"array expression");require(m->types.bases(data).size()==1,"base");require(bool(m->alias(name(ns,"Ptr",identity_kind::type))),"alias reuse");
-    put(dir/"B.h","namespace N { struct Bad : Base { unsigned short& in=x; }; }\n");frontend bad(manifest);auto* sentinel=m.get();require(!succeeded(compile_headers(bad.c,bad.p,bad.f,op,bad.d,m))&&m.get()==sentinel,"atomic failure");require(bad.d.records().size()==1&&bad.d.records()[0].id.value()==2025&&bad.d.records()[0].detail=="Reference binding names neither a member nor a visible Header static object","inherited diagnostic");// Same parser, same semantic destination: only one replay per specialization.
+    put(dir/"B.h","namespace N { struct Bad : Base { unsigned short& in=x; }; }\n");frontend bad(manifest);require(!succeeded(compile_headers(bad.c,bad.p,bad.f,op,bad.d,m))&&!m,"failed compilation leaves no current G");require(bad.d.records().size()==1&&bad.d.records()[0].id.value()==2025&&bad.d.records()[0].detail=="Reference binding names neither a member nor a visible Header static object","inherited diagnostic");// Same parser, same semantic destination: only one replay per specialization.
     put(dir/"A.h","template<class T,int N> struct Box { T a[N]; int n=N; }; template<class T> using Ptr=T*;\n");
     put(dir/"B.h","struct Data { Box<int,4> a; Box<int,2+2> b; Box<float,4> c; Ptr<int> p; Ptr<int> q; };\n");
     frontend t(manifest);std::unique_ptr<header_compilation> tm;require(succeeded(compile_headers(t.c,t.p,t.f,op,t.d,tm))&&tm,"template compilation");
@@ -328,4 +363,4 @@ struct ShapeE { int z[8]{8,7,6,5,4,3,2,1}; char label[8]="xyz"; ShapeE(){z[2]=42
     std::cout<<"HEADER_IDENTITY_EXECUTION_CONTRACT_PASS masks=1 shadow=1 growth=1 collision=1 macro=1\n";
     std::cout<<"HEADER_COMPILER_DECLARATIONS_CONTRACT_PASS\nHEADER_COMPILER_TEMPLATES_CONTRACT_PASS requests=5 replays=3 hits=2\n";}
 }
-int main(int argc,char** argv){try{if(argc==1)contract();else if(argc==2)compile(path(argv[1]));else if(argc==3&&std::string_view(argv[1])=="--audit")compile(path(argv[2]),true);else if(argc==3&&std::string_view(argv[1])=="--audit-shared")compile(path(argv[2]),true,semantic_program_mode::selective);else if(argc==3&&std::string_view(argv[1])=="--profile")real_project(path(argv[2]),semantic_program_mode::direct,true);else if(argc==3&&std::string_view(argv[1])=="--profile-shared")real_project(path(argv[2]),semantic_program_mode::selective,true);else if(argc==3&&std::string_view(argv[1])=="--project-shared")real_project(path(argv[2]),semantic_program_mode::selective);else if(argc==3&&std::string_view(argv[1])=="--census")structural_census(path(argv[2]));else if(argc==3&&std::string_view(argv[1])=="--cpu-loop")cpu_loop(path(argv[2]));else if(argc==3&&std::string_view(argv[1])=="--header-input")header_input(path(argv[2]));else if(argc==3&&std::string_view(argv[1])=="--prepare-only")prepare_only(path(argv[2]));else if(argc==3&&std::string_view(argv[1])=="--project")real_project(path(argv[2]));else throw std::runtime_error("args: [project.json] or --prepare-only project.json");return 0;}catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}}
+int main(int argc,char** argv){try{if(argc==1)contract();else if(argc==2)compile(path(argv[1]));else if(argc==3&&std::string_view(argv[1])=="--audit")compile(path(argv[2]),true);else if(argc==3&&std::string_view(argv[1])=="--audit-shared")compile(path(argv[2]),true,semantic_program_mode::selective);else if(argc==3&&std::string_view(argv[1])=="--profile")real_project(path(argv[2]),semantic_program_mode::direct,true);else if(argc==3&&std::string_view(argv[1])=="--profile-shared")real_project(path(argv[2]),semantic_program_mode::selective,true);else if(argc==3&&std::string_view(argv[1])=="--project-shared")real_project(path(argv[2]),semantic_program_mode::selective);else if(argc==3&&std::string_view(argv[1])=="--census")structural_census(path(argv[2]));else if(argc==3&&std::string_view(argv[1])=="--cpu-loop")cpu_loop(path(argv[2]));else if(argc==3&&std::string_view(argv[1])=="--cpu-phases")cpu_phases(path(argv[2]));else if(argc==3&&std::string_view(argv[1])=="--header-input")header_input(path(argv[2]));else if(argc==3&&std::string_view(argv[1])=="--prepare-only")prepare_only(path(argv[2]));else if(argc==3&&std::string_view(argv[1])=="--project")real_project(path(argv[2]));else throw std::runtime_error("args: [project.json] or --prepare-only project.json");return 0;}catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}}

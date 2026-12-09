@@ -104,7 +104,7 @@ server_status prepared_types::define_record(identity_ref id,semantic_record_kind
         fields.insert(fields.end(),m.begin(),m.end());parents.insert(parents.end(),b.begin(),b.end());for(std::size_t i=0;i<v.size();++i)if(v[i]!=semantic_value{})instructions.push_back({static_cast<std::uint32_t>(i),v[i]});r.record_kind=kind;r.polymorphic=polymorphic;r.index_member=index;r.defined=true;return ok;
     }catch(...){return fail;}
 }
-std::size_t prepared_types::storage_bytes() const noexcept{return enums.capacity()*sizeof(identity_ref)+locations.capacity()*sizeof(std::uint32_t)+records.capacity()*sizeof(semantic_named_type)+fields.capacity()*sizeof(semantic_member)+parents.capacity()*sizeof(semantic_base)+instructions.capacity()*sizeof(semantic_instruction)+member_index.capacity()*sizeof(member_slot)+expressions.capacity()*sizeof(semantic_derived)+derived_index.capacity()*sizeof(derived_slot);}
+std::size_t prepared_types::storage_bytes() const noexcept{return enum_scope_heads.capacity()*sizeof(std::uint32_t)+enum_scope_links.capacity()*sizeof(enum_scope_link)+enums.capacity()*sizeof(identity_ref)+locations.capacity()*sizeof(std::uint32_t)+records.capacity()*sizeof(semantic_named_type)+fields.capacity()*sizeof(semantic_member)+parents.capacity()*sizeof(semantic_base)+instructions.capacity()*sizeof(semantic_instruction)+member_index.capacity()*sizeof(member_slot)+expressions.capacity()*sizeof(semantic_derived)+derived_index.capacity()*sizeof(derived_slot);}
 namespace {
 bool enum_fits(semantic_intrinsic t,semantic_value v) noexcept {
     unsigned width=0;bool sign=false;
@@ -131,6 +131,12 @@ server_status prepared_types::define_enum(identity_ref id,semantic_intrinsic sto
     const auto slot=record_slot(id);
     if(slot){const auto& r=records[slot-1];if(r.kind!=semantic_named_kind::enumeration||(r.enum_flags&3)!=(flags&3)||(fixed&&r.storage!=storage))return bad;if(!body)return ok;if(r.enum_flags&4){if(r.storage!=storage||r.members.count!=m.size())return bad;const auto old=members(id);for(std::size_t i=0;i<m.size();++i)if(old[i].name!=m[i].name||construction(id,static_cast<std::uint32_t>(i))!=v[i])return bad;return ok;}}
     try{
+        identity_record enum_identity{};const bool add_scope=body&&!scoped;
+        if(add_scope){
+            if(!who.record(id,enum_identity)||!enum_identity.parent)return bad;
+            if(!reserve_append(enum_scope_links,1))return fail;
+            if(enum_identity.parent.slot()>=enum_scope_heads.size())enum_scope_heads.resize(static_cast<std::size_t>(enum_identity.parent.slot())+1);
+        }
         // Declaration-local scratch; reject duplicates before publication.
         std::vector<member_slot> sorted;sorted.reserve(m.size());for(std::size_t i=0;i<m.size();++i)sorted.push_back({m[i].name.value(),static_cast<std::uint32_t>(i)});
         std::sort(sorted.begin(),sorted.end(),[](auto a,auto b){return a.name<b.name;});
@@ -139,11 +145,22 @@ server_status prepared_types::define_enum(identity_ref id,semantic_intrinsic sto
         semantic_named_type r{};r.who=id;r.kind=semantic_named_kind::enumeration;r.storage=storage;r.defined=true;r.enum_flags=flags;
         r.members={static_cast<std::uint32_t>(fields.size()),static_cast<std::uint32_t>(m.size())};r.program={static_cast<std::uint32_t>(instructions.size()),static_cast<std::uint32_t>(v.size())};
         if(!slot){const auto st=append_type(r);if(!succeeded(st))return st;enums.push_back(id);}else records[slot-1]=r;
-        fields.insert(fields.end(),m.begin(),m.end());member_index.insert(member_index.end(),sorted.begin(),sorted.end());for(std::size_t i=0;i<v.size();++i)instructions.push_back({static_cast<std::uint32_t>(i),v[i]});return ok;
+        fields.insert(fields.end(),m.begin(),m.end());member_index.insert(member_index.end(),sorted.begin(),sorted.end());for(std::size_t i=0;i<v.size();++i)instructions.push_back({static_cast<std::uint32_t>(i),v[i]});if(add_scope){auto& head=enum_scope_heads[enum_identity.parent.slot()];enum_scope_links.push_back({id,head});head=static_cast<std::uint32_t>(enum_scope_links.size());}return ok;
     }catch(...){return fail;}
 }
 bool prepared_types::enum_constant(identity_ref scope,string_id name,bool qualified,identity_ref& owner,semantic_value& value) const noexcept {
-    owner={};value={};for(auto current=scope;current;){identity_ref found{};semantic_value candidate{};for(auto id:enums){const auto* r=find(id);identity_record rec;if(!r||!(r->enum_flags&4)||!who.record(id,rec))continue;if(qualified?id!=current:(rec.parent!=current||(r->enum_flags&1)))continue;const auto i=find_member(id,name);if(i==no_member)continue;if(found)return false;found=id;candidate=construction(id,i);}if(found){owner=found;value=candidate;return true;}if(qualified||current==who.root())break;identity_record rec;if(!who.record(current,rec))break;current=rec.parent;}return false;
+    owner={};value={};
+    if(qualified){const auto* r=find(scope);if(!r||r->kind!=semantic_named_kind::enumeration||!(r->enum_flags&4))return false;
+        const auto i=find_member(scope,name);if(i==no_member)return false;owner=scope;value=construction(scope,i);return true;}
+    if(enum_scope_links.empty())return false;
+    for(auto current=scope;current;){identity_ref found{};semantic_value candidate{};
+        if(current.slot()<enum_scope_heads.size()&&who.contains(current)){
+            for(auto link=enum_scope_heads[current.slot()];link;link=enum_scope_links[link-1].next){const auto id=enum_scope_links[link-1].who;
+                const auto i=find_member(id,name);if(i==no_member)continue;if(found)return false;found=id;candidate=construction(id,i);}
+        }
+        if(found){owner=found;value=candidate;return true;}if(current==who.root())break;
+        identity_record rec;if(!who.record(current,rec))break;current=rec.parent;
+    }return false;
 }
 bool prepared_types::normalize_enum_constant(semantic_type_ref target,identity_ref owner,semantic_value value) const noexcept {
     if(enums.empty())return !owner;

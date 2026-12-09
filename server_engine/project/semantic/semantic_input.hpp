@@ -46,7 +46,7 @@ public:
             // The tiny index only chooses a candidate; full byte equality is mandatory.
             const auto spelling=out.source.identifier;
             auto& entry=identifiers[cache_slot(spelling)];
-            if(entry.id&&entry.spelling==spelling){out.identifier=entry.id;if(profile)++profile->identifier_hits;}
+            if(entry.id&&entry.spelling.size()==spelling.size()&&(entry.spelling.data()==spelling.data()||entry.spelling==spelling)){out.identifier=entry.id;if(profile)++profile->identifier_hits;}
             else {if(profile)++profile->identifier_misses;status=strings.intern(spelling,out.identifier);
                 if(succeeded(status))entry={spelling,out.identifier};}
             if(!succeeded(status))out={};

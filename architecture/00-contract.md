@@ -18,7 +18,7 @@ BUILD, REBUILD, incremental compilation, previous PUBLISH cache reuse, a full ge
 
 ## Publication boundary
 
-Retain explicit PUBLISH/LOAD/UNLOAD transitions and V4 server-state behavior unless an approved contract change is documented. V4 full PUBLISH currently removes the previous artifact set before construction; this proposal does not decide failure rollback or an A/B publication scheme. Prevent a partial/mismatched generation from becoming active. Both persisted artifacts must carry compatible generation, ABI and schema metadata. Exact crash/durability policy is a design decision requiring review, not a performance shortcut.
+Retain explicit PUBLISH/LOAD/UNLOAD transitions. Approved single-current-version policy: no previous Resident Project, no previous generation fallback and no automatic rollback. A full PUBLISH is admitted only after the old project is unloaded and all borrowers are released. Before preparing new project data, invalidate the old published generation; LOAD must not expose it after an admitted PUBLISH fails. Failure discards the candidate, reports diagnostics and leaves the project unloaded until corrected input is explicitly published. Only a complete current generation with matching ABI/schema metadata may be activated. Do not support old artifact schemas by migration or fallback; reject and require fresh PUBLISH. See 43-single-current-project.md. Physical deletion, crash-safe invalidation and lifecycle enforcement remain implementation gates; this is not a claim of durable atomic publication.
 
 ## Hard gates
 

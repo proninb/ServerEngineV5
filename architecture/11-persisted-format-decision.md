@@ -27,8 +27,10 @@ and inter-region dependency compilation remain open.
 - Full PUBLISH creates both files anew; no older generation cache. This offline
   implementation uses staging names in an empty isolated directory. A partial
   pair is rejected; two renames are NOT a durable atomic transaction. Real
-  publication locking, failure rollback policy and power-loss durability are
-  deliberately not decided here. No change to V4 or existing project files.
+  publication locking and power-loss durability remain undecided implementation
+  gates. The approved current-only policy (43-single-current-project.md)
+  excludes previous-generation rollback and old-schema migration. No change
+  to V4 or existing project files.
 
 ## Pending before production format freeze
 

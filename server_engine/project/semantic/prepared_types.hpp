@@ -95,6 +95,9 @@ private:
     std::vector<std::uint32_t> locations;
     std::vector<semantic_named_type> records;
     std::vector<identity_ref> enums;
+    struct enum_scope_link {identity_ref who;std::uint32_t next=0;};
+    std::vector<std::uint32_t> enum_scope_heads; // one-based links by parent WHO slot
+    std::vector<enum_scope_link> enum_scope_links;
     std::vector<semantic_member> fields;
     std::vector<semantic_base> parents;
     std::vector<semantic_instruction> instructions;

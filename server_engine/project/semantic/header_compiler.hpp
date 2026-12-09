@@ -112,7 +112,9 @@ public:
         const auto it=derived_aliases.find(id.value());return it==derived_aliases.end()?semantic_type_ref{}:it->second;
     }
 };
-// Requires successful contextual preparation. The full PP/semantic failure
-// precedence and full grammar are not yet qualified. Source roots are untouched.
+// Requires successful contextual preparation and no outstanding borrowers of out.
+// Releases the old Header result before compilation; failure leaves out empty.
+// The full PP/semantic failure precedence and grammar are not yet qualified.
+// Source roots are untouched; no Server lifecycle or artifact publication here.
 [[nodiscard]] server_status compile_headers(const project_configuration&,const frontend_physical&,const frontend_contextual&,operation_id,diagnostic_collection&,std::unique_ptr<header_compilation>&,std::string* conflict_report=nullptr,semantic_program_mode mode=semantic_program_mode::direct,header_execution_profile* profile=nullptr);
 }

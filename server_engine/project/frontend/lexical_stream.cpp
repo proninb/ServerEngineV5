@@ -38,13 +38,5 @@ server_status lexical_stream::append(token_kind kind,std::uint32_t offset,std::u
     values.push_back(header.value());if(big_delta) values.push_back(delta);if(big_length) values.push_back(length);
     last_offset=offset;++tokens;return server_status::success;
 }
-bool decode_physical_token(std::span<const std::uint32_t> words,std::size_t& word,std::uint32_t& base,physical_token& out) noexcept {
-    if(word>=words.size()) return false;
-    auto i=word;const auto h=lexical_token::from_value(words[i++]);if(!h) return false;
-    auto d=h.delta(),n=h.length();
-    if(d==lexical_token::extended_delta){if(i==words.size()) return false;d=words[i++];}
-    if(n==lexical_token::extended_length){if(i==words.size()) return false;n=words[i++];}
-    if(d>max32-base) return false;
-    base+=d;word=i;out={h.kind(),base,n};return true;
-}
+
 }

@@ -69,7 +69,15 @@ struct frontend_semantic_token final {
 class frontend_token_cursor final {
 public:
     frontend_token_cursor(const project_configuration&,const frontend_physical&,const frontend_contextual&,const frontend_root&) noexcept;
-    [[nodiscard]] bool next(frontend_semantic_token&) noexcept;
+    [[nodiscard]] bool next(frontend_semantic_token& out) noexcept {
+        // Run entry, contextual events, substitution and EOF stay on the checked slow path.
+        if(!good||!started||word>=run_end||substituted)return next_slow(out);
+        physical_token t;
+        if(!decode_physical_token(run_words,word,base,t)||t.offset>run_bytes.size()||t.length>run_bytes.size()-t.offset){good=false;out={};return false;}
+        const auto raw=run_bytes.substr(t.offset,t.length);
+        out={run_file,run_occurrence,t,raw,t.kind==token_kind::identifier?raw:std::string_view{}};
+        return true;
+    }
     [[nodiscard]] bool valid() const noexcept {return good;}
     using reuse_callback=server_status(*)(void*,const frontend_reuse_event&,bool&) noexcept;
     void configure_reuse(void* context,reuse_callback callback) noexcept {reuse_context=context;reuse=callback;}
@@ -94,5 +102,6 @@ private:
     reuse_callback reuse=nullptr;
     server_status event_status=server_status::success;
     bool dispatch_events() noexcept;
+    [[nodiscard]] bool next_slow(frontend_semantic_token&) noexcept;
 };
 }

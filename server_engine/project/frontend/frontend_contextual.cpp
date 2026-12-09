@@ -213,7 +213,7 @@ bool frontend_token_cursor::dispatch_events() noexcept {
     }
     return true;
 }
-bool frontend_token_cursor::next(frontend_semantic_token& out) noexcept{
+bool frontend_token_cursor::next_slow(frontend_semantic_token& out) noexcept{
     // Every successful read overwrites the entire token. EOF/failure clears it.
     if(!good){out={};return false;}
     for(;;){

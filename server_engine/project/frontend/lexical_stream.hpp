@@ -36,5 +36,13 @@ private:
 };
 // Decode from an ordinary stream start or a directive anchor. `base` is the
 // previous token's physical start (zero before the first token).
-[[nodiscard]] bool decode_physical_token(std::span<const std::uint32_t>, std::size_t& word, std::uint32_t& base, physical_token&) noexcept;
+[[nodiscard]] inline bool decode_physical_token(std::span<const std::uint32_t> words,std::size_t& word,std::uint32_t& base,physical_token& out) noexcept {
+    if(word>=words.size()) return false;
+    auto i=word;const auto h=lexical_token::from_value(words[i++]);if(!h) return false;
+    auto d=h.delta(),n=h.length();
+    if(d==lexical_token::extended_delta){if(i==words.size()) return false;d=words[i++];}
+    if(n==lexical_token::extended_length){if(i==words.size()) return false;n=words[i++];}
+    if(d>std::uint32_t{0xffffffffu}-base) return false;
+    base+=d;word=i;out={h.kind(),base,n};return true;
+}
 }

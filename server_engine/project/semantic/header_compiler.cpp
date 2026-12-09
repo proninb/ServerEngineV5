@@ -155,7 +155,7 @@ public:
     void finish(){phase_clock clock(profile?&profile->pending_ns:nullptr);resolve_pending_bindings();
         if(profile){for(const auto& f:record_frames)profile->record_scratch_bytes+=f.capacity_bytes();profile->record_scratch_bytes+=string_buffer.capacity()+override_prefixes.capacity()*sizeof(std::uint64_t)+override_slots.capacity()*sizeof(override_entry)+construction_shapes.capacity()*sizeof(construction_shape_entry);}}
 
-    void root(semantic_token_input& stream,file_id file){input=&stream;root_file=file;token={};last={file,{}};static_scope_name={};cpp_depth=0;cpp_boundary=true;stream.configure_reuse(this,&parser::reuse_dispatch);advance();scope(ids.root(),false,0);if(!captures.empty())throw status_failure{invalid};}
+    void root(semantic_token_input& stream,file_id file){input=&stream;root_file=file;token={};last={file,{}};static_scope_name={};invalidate_static_lookup();cpp_depth=0;cpp_boundary=true;stream.configure_reuse(this,&parser::reuse_dispatch);advance();scope(ids.root(),false,0);if(!captures.empty())throw status_failure{invalid};}
 private:
     header_compilation& model;prepared_types& types;identity_space& ids;string_table& strings;
     const project_configuration& config;const frontend_contextual& contextual;std::string* conflict_report;header_execution_profile* profile;
@@ -330,20 +330,32 @@ private:
         if(const auto* d=types.derived(t)){static constexpr std::string_view names[]={"const(","volatile(","ptr(","lref(","rref(","array(","unsized("};const auto copy=*d;key+=names[static_cast<unsigned>(copy.kind)];if(!type_key(copy.child,key,depth+1))return false;if(copy.kind==D::bounded_array){key+=',';key+=std::to_string(copy.extent);}key+=')';return true;}
         auto id=type_who(t);if(!types.find(id))return false;std::vector<string_id> parts;while(id&&id!=ids.root()){identity_record r;if(!ids.record(id,r))return false;parts.push_back(r.name);id=r.parent;}for(auto it=parts.rbegin();it!=parts.rend();++it){key+="::";key+=strings.get(*it);}return true;
     }
+    // One-argument specializations: reuse only a previously successful exact key.
+    // Multi-argument and explicit-specialization resolution retain the original path.
+    struct template_hit {identity_ref definition{};std::uint64_t argument=0;identity_ref specialization{};};
+    std::array<template_hit,1024> template_hits{};
+    template_hit& template_hit_slot(identity_ref def,std::uint64_t argument) noexcept {
+        auto h=argument^(std::uint64_t{def.value()}*0x9e3779b97f4a7c15ULL);h^=h>>33;h*=0xff51afd7ed558ccdULL;h^=h>>33;
+        return template_hits[static_cast<std::size_t>(h)&(template_hits.size()-1)];
+    }
     resolved_type instantiate(identity_ref& id,identity_ref argument_scope,bool resolve_only=false){
         const auto found=model.templates.find(id.value());if(found==model.templates.end())fail("Type is not a visible template");const auto* def=&found->second;
         const bool alias=def->tokens.front().kind==K::kw_using;if(alias&&resolve_only)fail("Alias templates do not have explicit specializations",F::unsupported);
         if(template_depth>=64)fail("Template instantiation depth exceeded",F::unsupported);++template_depth;struct depth_guard{unsigned& depth;~depth_guard(){--depth;}} guard{template_depth};
+        const auto template_who=id;const bool single=!resolve_only&&def->parameters.size()==1;std::uint64_t single_argument=0;
+        auto hit=[&](std::uint64_t arg){single_argument=arg;if(!single)return identity_ref{};const auto& e=template_hit_slot(template_who,arg);return e.definition==template_who&&e.argument==arg?e.specialization:identity_ref{};};
+        auto remember=[&]{if(single)template_hit_slot(template_who,single_argument)={template_who,single_argument,id};};
+        auto finish_hit=[&](identity_ref cached){template_close();id=cached;++model.template_requests;++model.template_hits;return named_type(id);};
         const auto template_id=def->tokens[1].identifier;std::string key(strings.get(template_id));key+='<';replay_frame frame;std::vector<std::int64_t> integers;
-        advance();for(std::size_t i=0;i<def->parameters.size();++i){const auto& p=def->parameters[i];if(i){expect(K::comma,"Expected ',' between template arguments");key+=',';}if(p.type){auto t=parse_type(argument_scope);frame.bindings.emplace_back(p.name,t);if(!type_key(t.type,key))fail("Invalid template type argument");integers.push_back(0);}else{const auto n=expression();if(n<(std::numeric_limits<int>::min)()||n>(std::numeric_limits<int>::max)())fail("Template int argument is out of range");integers.push_back(n);key+=std::to_string(n);}if(key.size()>65536)fail("Template specialization name limit exceeded",F::unsupported);}
+        advance();for(std::size_t i=0;i<def->parameters.size();++i){const auto& p=def->parameters[i];if(i){expect(K::comma,"Expected ',' between template arguments");key+=',';}if(p.type){auto t=parse_type(argument_scope);if(const auto cached=hit(t.type.value()))return finish_hit(cached);frame.bindings.emplace_back(p.name,t);if(!type_key(t.type,key))fail("Invalid template type argument");integers.push_back(0);}else{const auto n=expression();if(n<(std::numeric_limits<int>::min)()||n>(std::numeric_limits<int>::max)())fail("Template int argument is out of range");if(const auto cached=hit(static_cast<std::uint64_t>(n)))return finish_hit(cached);integers.push_back(n);key+=std::to_string(n);}if(key.size()>65536)fail("Template specialization name limit exceeded",F::unsupported);}
         template_close();key+='>';string_id name;require(strings.intern(key,name),"Template specialization name");id=resolve(def->scope,name,identity_kind::type,"Template specialization identity");if(resolve_only)return {};
-        ++model.template_requests;if(types.find(id)||model.alias(id)){++model.template_hits;return named_type(id);}
+        ++model.template_requests;if(types.find(id)||model.alias(id)){++model.template_hits;remember();return named_type(id);}
         if(const auto e=model.specializations.find(id.value());e!=model.specializations.end()){def=&e->second;frame.bindings.clear();integers.clear();}
         frame.definition=def;frame.template_name=template_id;frame.specialization=name;frame.integers=std::move(integers);
         // Same parser, local replay cursor. Restore the argument stream including
         // a pending second '>' of a shift_right token, even on failure.
         struct restore{parser& p;replay_frame* old;canonical_token tok;header_location last;number numeric;string_id literal;~restore(){p.replay=old;p.token=tok;p.last=last;p.replay_number=numeric;p.replay_literal=literal;}} saved{*this,replay,token,last,replay_number,replay_literal};
-        replay=&frame;token={};advance();++model.template_replays;if(alias)using_decl(def->scope);else {auto origin=def->index_origin;for(std::size_t i=0;def->index_parameter&&i<def->parameters.size();++i)if(def->parameters[i].name==def->index_parameter)origin=frame.integers[i];record(def->scope,0,def->index_member,origin);}if(!at(K::invalid))fail("Unexpected tokens after instantiated record",F::syntax);return named_type(id);
+        replay=&frame;token={};advance();++model.template_replays;if(alias)using_decl(def->scope);else {auto origin=def->index_origin;for(std::size_t i=0;def->index_parameter&&i<def->parameters.size();++i)if(def->parameters[i].name==def->index_parameter)origin=frame.integers[i];record(def->scope,0,def->index_member,origin);}if(!at(K::invalid))fail("Unexpected tokens after instantiated record",F::syntax);remember();return named_type(id);
     }
     void template_decl(identity_ref owner){
         header_template_definition def;def.scope=owner;def.root=root_file;advance();expect(K::less,"Expected '<' after template");while(!at(K::greater)){header_template_parameter p;p.type=at(K::kw_typename)||at(K::kw_class);if(!p.type&&!at(K::kw_int))fail("Template parameters support typename/class and int",F::unsupported);advance();p.name=identifier("Expected template parameter name");if(std::any_of(def.parameters.begin(),def.parameters.end(),[&](auto x){return x.name==p.name;}))fail("Duplicate template parameter");if(def.parameters.size()>=32)fail("Template parameter limit exceeded",F::unsupported);def.parameters.push_back(p);advance();if(at(K::greater))break;expect(K::comma,"Expected ',' between template parameters");if(at(K::greater))fail("Trailing comma in template parameters",F::syntax);}
@@ -431,13 +443,30 @@ private:
     }
     // V4 constructor member lookup: direct declaration shadows inherited names.
     // Two distinct base subobjects are ambiguous, even if the declaration is shared.
-    struct field_lookup {T type{};std::vector<semantic_step> path;bool accessible=true,invalid=false;};
-    field_lookup constructor_field(identity_ref id,string_id name,unsigned depth=0){
-        if(depth>=128)return {{},{},false,true};
+    struct field_lookup {T type{};std::span<const semantic_step> path;bool accessible=true,invalid=false;};
+    std::vector<semantic_step> constructor_walk_steps,constructor_result_steps;
+    bool constructor_field_walk(identity_ref id,string_id name,unsigned depth,bool accessible,field_lookup& result){
+        if(depth>=128)return false;
         const auto local=types.find_member(id,name);const auto fields=types.members(id);
-        if(local!=prepared_types::no_member&&local<fields.size())return {fields[local].type,{{local,semantic_step_kind::member,{}}},depth==0||fields[local].access!=A::private_access,false};
-        field_lookup result;const auto parents=types.bases(id);
-        for(std::size_t i=0;i<parents.size();++i){auto candidate=constructor_field(parents[i].who,name,depth+1);if(candidate.invalid)return candidate;if(!candidate.type)continue;if(result.type)return {{},{},false,true};candidate.path.insert(candidate.path.begin(),{i,semantic_step_kind::base,{}});candidate.accessible=candidate.accessible&&(depth==0||parents[i].access!=A::private_access);result=std::move(candidate);}return result;
+        if(local!=prepared_types::no_member&&local<fields.size()){
+            if(result.type)return false;
+            constructor_result_steps.assign(constructor_walk_steps.begin(),constructor_walk_steps.end());
+            constructor_result_steps.push_back({local,semantic_step_kind::member,{}});
+            result.type=fields[local].type;result.accessible=accessible&&(depth==0||fields[local].access!=A::private_access);
+            return true;
+        }
+        const auto parents=types.bases(id);
+        for(std::size_t i=0;i<parents.size();++i){
+            constructor_walk_steps.push_back({i,semantic_step_kind::base,{}});
+            const bool valid=constructor_field_walk(parents[i].who,name,depth+1,accessible&&(depth==0||parents[i].access!=A::private_access),result);
+            constructor_walk_steps.pop_back();if(!valid)return false;
+        }
+        return true;
+    }
+    field_lookup constructor_field(identity_ref id,string_id name){
+        constructor_walk_steps.clear();constructor_result_steps.clear();field_lookup result;
+        if(!constructor_field_walk(id,name,0,true,result))return {{},{},false,true};
+        result.path=constructor_result_steps;return result;
     }
     bool scalar_leaf(T t)const noexcept {const auto* entry=types.find(type_who(t));return t.kind()==semantic_type_kind::intrinsic||(entry&&(entry->kind==semantic_named_kind::enumeration||entry->kind==semantic_named_kind::nominal_scalar));}
     bool aggregate_type(T t)const noexcept {const auto* n=types.find(type_who(t));const auto* d=types.derived(t);return (n&&n->kind==semantic_named_kind::record)||(d&&d->kind==D::bounded_array);}
@@ -486,12 +515,29 @@ private:
     // Source endpoint lookup is distinct from constructor member lookup.
     T without_cv(T type) const noexcept {while(const auto* d=types.derived(type)){if(!cv(d->kind))break;type=d->child;}return type;}
     T selector_type(T type,std::vector<semantic_step>& steps){type=without_cv(type);if(const auto* d=types.derived(type);d&&reference(d->kind)){steps.push_back({0,semantic_step_kind::dereference,{}});type=without_cv(d->child);}return type;}
-    bool source_member(identity_ref owner,string_id name,std::vector<semantic_step>& steps,T& type,unsigned depth=0){
+    struct member_transition {std::uint64_t key=0;T type{};std::uint8_t count=0;std::array<semantic_step,8> path{};};
+    std::vector<member_transition> member_transitions=std::vector<member_transition>(2048);
+    bool source_member(identity_ref owner,string_id name,std::vector<semantic_step>& steps,T& type){
+        const auto key=(std::uint64_t{owner.value()}<<32)|name.value();
+        auto h=key;h^=h>>33;h*=0xff51afd7ed558ccdULL;h^=h>>33;
+        auto& e=member_transitions[static_cast<std::size_t>(h)&(member_transitions.size()-1)];
+        if(key&&e.key==key){if(!e.count)return false;steps.insert(steps.end(),e.path.begin(),e.path.begin()+e.count);type=e.type;return true;}
+        const auto begin=steps.size();const auto* record=types.find(owner);
+        const bool stable=record&&record->defined&&record->kind==semantic_named_kind::record;
+        const bool found=source_member_walk(owner,name,steps,type,0);
+        const auto count=steps.size()-begin;
+        if(stable&&key&&count<=e.path.size()){
+            e.key=key;e.count=found?static_cast<std::uint8_t>(count):0;e.type=found?type:T{};
+            if(found)std::copy_n(steps.begin()+static_cast<std::ptrdiff_t>(begin),count,e.path.begin());
+        }
+        return found;
+    }
+    bool source_member_walk(identity_ref owner,string_id name,std::vector<semantic_step>& steps,T& type,unsigned depth){
         if(depth>=64) return false;
         const auto* record=types.find(owner);if(!record||!record->defined||record->kind!=semantic_named_kind::record)return false;
         std::uint32_t local=prepared_types::no_member;
         if(const auto* field=types.lookup_member(*record,name,local)){steps.push_back({local,semantic_step_kind::member,{}});type=field->type;return true;}
-        const auto bases=types.bases(*record);for(std::size_t i=0;i<bases.size();++i){const auto begin=steps.size();steps.push_back({i,semantic_step_kind::base,{}});if(source_member(bases[i].who,name,steps,type,depth+1))return true;steps.resize(begin);}return false;
+        const auto bases=types.bases(*record);for(std::size_t i=0;i<bases.size();++i){const auto begin=steps.size();steps.push_back({i,semantic_step_kind::base,{}});if(source_member_walk(bases[i].who,name,steps,type,depth+1))return true;steps.resize(begin);}return false;
     }
     bool indexed_field(identity_ref owner,std::vector<semantic_step>& ancestry,std::vector<semantic_step>& selected,T& type,std::int64_t& origin,unsigned depth=0){
         const auto* entry=types.find(owner);if(!entry||entry->kind!=semantic_named_kind::record)return false;
@@ -792,8 +838,20 @@ private:
         if(!fixed){bool found=false;for(auto candidate:{I::signed_int,I::unsigned_int,I::signed_long_long,I::unsigned_long_long}){bool fits=true;for(auto value:values)fits&=enum_fits(candidate,value);if(fits){underlying=candidate;found=true;break;}}if(!found)fail("No integral type can represent all enumerators");for(auto& n:names)n.type=types.intrinsic(underlying);}
         if(model.alias(id))fail("Enum conflicts with a derived-type alias");require(types.define_enum(id,underlying,scoped,fixed,body,names,values),"Enum declaration conflicts with an existing type");contribution(id,l,body?header_contribution_kind::definition:header_contribution_kind::declaration);advance();
     }
-    identity_ref static_object(identity_ref owner,string_id name) const noexcept{if(!static_scope_name)return {};for(auto current=owner;current;){auto inner=ids.find(current,static_scope_name,identity_kind::namespace_scope);if(inner){const auto id=ids.find(inner,name,identity_kind::object);const auto* obj=model.objects.object(model.objects.find_object(id));if(obj&&(obj->state&semantic_objects::internal_static))return id;}identity_record r;if(!ids.record(current,r))break;current=r.parent;}return {};}
-    void static_decl(identity_ref owner){advance();auto t=parse_type(owner);const auto l=loc();const auto name=identifier("Expected Header static object name");advance();arrays(t);if(!t.complete&&!t.indirect)fail("Header static object requires a complete type");auto o=initializer(owner,t.type,false);if(o.reference||o.value.kind==V::object_binding)fail("Header static object initializer requires a scalar constant or zero initialization",F::unsupported);if(!at(K::semicolon))fail("Expected ';' after Header static object",F::syntax);if(!static_scope_name){const auto text="<static-root:"+std::to_string(root_file.value())+">";require(strings.intern(text,static_scope_name),"Header static scope");}const auto inner=resolve(owner,static_scope_name,identity_kind::namespace_scope,"Header static scope");const auto id=resolve(inner,name,identity_kind::object,"Header static object identity");std::uint32_t slot=0;require(model.objects.add_object(id,t.type,semantic_objects::internal_static|(o.explicit_value?semantic_objects::explicit_initial:0),o.value,slot),"Conflicting Header static object declaration");if(!o.bytes.empty())initialize_bytes(id,t.type,o.bytes);contribution(id,l,header_contribution_kind::object);advance();}
+    struct static_lookup_entry {std::uint64_t key=0,epoch=0;identity_ref result{};};
+    mutable std::array<static_lookup_entry,2048> static_lookup{};
+    std::uint64_t static_lookup_epoch=1;
+    void invalidate_static_lookup() noexcept {if(++static_lookup_epoch==0){static_lookup.fill({});static_lookup_epoch=1;}}
+    identity_ref static_object(identity_ref owner,string_id name) const noexcept {
+        if(!static_scope_name)return {};
+        const auto key=(std::uint64_t{owner.value()}<<32)|name.value();
+        auto h=key;h^=h>>33;h*=0xff51afd7ed558ccdULL;h^=h>>33;
+        auto& e=static_lookup[static_cast<std::size_t>(h)&(static_lookup.size()-1)];
+        if(e.epoch==static_lookup_epoch&&e.key==key)return e.result;
+        const auto result=static_object_walk(owner,name);e={key,static_lookup_epoch,result};return result;
+    }
+    identity_ref static_object_walk(identity_ref owner,string_id name) const noexcept{if(!static_scope_name)return {};for(auto current=owner;current;){auto inner=ids.find(current,static_scope_name,identity_kind::namespace_scope);if(inner){const auto id=ids.find(inner,name,identity_kind::object);const auto* obj=model.objects.object(model.objects.find_object(id));if(obj&&(obj->state&semantic_objects::internal_static))return id;}identity_record r;if(!ids.record(current,r))break;current=r.parent;}return {};}
+    void static_decl(identity_ref owner){advance();auto t=parse_type(owner);const auto l=loc();const auto name=identifier("Expected Header static object name");advance();arrays(t);if(!t.complete&&!t.indirect)fail("Header static object requires a complete type");auto o=initializer(owner,t.type,false);if(o.reference||o.value.kind==V::object_binding)fail("Header static object initializer requires a scalar constant or zero initialization",F::unsupported);if(!at(K::semicolon))fail("Expected ';' after Header static object",F::syntax);if(!static_scope_name){const auto text="<static-root:"+std::to_string(root_file.value())+">";require(strings.intern(text,static_scope_name),"Header static scope");}const auto inner=resolve(owner,static_scope_name,identity_kind::namespace_scope,"Header static scope");const auto id=resolve(inner,name,identity_kind::object,"Header static object identity");std::uint32_t slot=0;require(model.objects.add_object(id,t.type,semantic_objects::internal_static|(o.explicit_value?semantic_objects::explicit_initial:0),o.value,slot),"Conflicting Header static object declaration");if(!o.bytes.empty())initialize_bytes(id,t.type,o.bytes);contribution(id,l,header_contribution_kind::object);invalidate_static_lookup();advance();}
     void bind_member(const std::vector<semantic_member>& members,std::vector<semantic_value>& values,std::uint32_t target,std::uint32_t source,header_location l){const auto* to=types.derived(members[target].type);T from=members[source].type;if(const auto* d=types.derived(from);d&&reference(d->kind))from=d->child;if(!to||!reference(to->kind)||to->child!=from)fail_at(l,"Reference binding type does not match bound member type");values[target]={0,0,source+1,V::member_binding};}
     bool word(std::string_view v)const noexcept{return at(K::identifier)&&strings.get(token.identifier)==v;}
     void attributes(string_id& member,std::int64_t& origin,string_id* parameter=nullptr){
@@ -866,6 +924,9 @@ private:
 };
 }
 server_status compile_headers(const project_configuration& cfg,const frontend_physical& physical,const frontend_contextual& contextual,operation_id operation,diagnostic_collection& diagnostics,std::unique_ptr<header_compilation>& out,std::string* conflict_report,semantic_program_mode mode,header_execution_profile* profile){
+    // The accepted new compilation owns the only current Header result.
+    // All borrowers of the old result must have been released by the caller.
+    out.reset();
     if(profile)*profile={};
     try{if(conflict_report)conflict_report->clear();auto candidate=std::make_unique<header_compilation>(mode);parser p(*candidate,cfg,contextual,conflict_report,profile);std::size_t root=0;for(auto id:cfg.headers()){if(root>=contextual.roots().size()||contextual.roots()[root].file!=id)throw rejected{{id,{}},F::semantic,"Header root ordering mismatch"};semantic_token_input input(cfg,physical,contextual,contextual.roots()[root++],candidate->strings,profile?&profile->input:nullptr);p.root(input,id);}if(root+cfg.sources().size()!=contextual.roots().size())throw rejected{{},F::semantic,"Contextual root count mismatch"};p.finish();candidate->objects.finish_programs();out=std::move(candidate);return server_status::success;}
     catch(const rejected& e){try{if(const auto* file=cfg.find(e.location.file)){const auto s=diagnostics.add_source(file->path,std::string(cfg.snapshot(e.location.file)));emit_compiler_failure(diagnostics,operation,e.kind,diagnostics.locate(s,e.location.range.offset,e.location.range.length),e.detail);}else emit_compiler_failure(diagnostics,operation,e.kind,{},e.detail);}catch(...){return server_status::io_error;}return invalid;}

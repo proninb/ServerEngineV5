@@ -10,7 +10,9 @@ with owner-local separate provenance. Reuse working vectors, do not build a
 second Graph. Only unresolved/error candidates retain compact pending selectors
 until the existing Header binding diagnostic boundary. A prior declaration
 error must retain precedence over that deferred check. A failed candidate is
-never published; a pre-existing G remains unchanged.
+never published. The original 01 output-retention behavior is superseded by
+43-single-current-project.md: the current Header output is cleared before a
+new compile, and failure leaves it empty.
 
 `semantic_objects::intern_resolved_path` is the trusted producer contract:
 canonical root + normalized steps + already validated leaf, no second semantic
