@@ -1,5 +1,5 @@
 #pragma once
-// 20B3 research consumer: Windows x64, pack 8. No persisted format or dense link list.
+// 20B4 research consumer: Windows x64, pack 8. No persisted format or dense link list.
 #include "project/semantic/header_compiler.hpp"
 #include <algorithm>
 #include <bit>
@@ -91,6 +91,11 @@ using selector_key=std::vector<std::pair<unsigned,U>>;
 struct dynamic_target {address_program address;selector_key selector;};
 struct graph_binding {U target=0;address_program source;bool target_absolute=false,source_absolute=false;std::uint32_t dynamic=0;}; // dynamic is one-based
 struct execution_metrics {U deferred_instances=0,early_resolutions=0,duplicate_dynamic_selectors=0;};
+struct binding_occurrence {U origin=0;std::uint32_t descriptor=0;friend bool operator==(const binding_occurrence&,const binding_occurrence&)=default;};
+struct binding_conflict {U target;binding_occurrence loser,winner;};
+// Optional sparse journal: no source strings, no Diagnostic calls, no SHM changes.
+struct binding_trace {std::vector<binding_conflict> conflicts;};
+struct binding_origin {identity_ref owner;std::uint32_t ordinal=0,event=UINT32_MAX;};
 struct dynamic_store {U root=0;address_program address;store value;};
 struct repeat {U offset=0,stride=0,count=0;std::uint32_t recipe=0;unsigned kind=0;U ordinal=0;};
 struct recipe {U size=0;std::vector<repeat> children;std::vector<store> stores;std::vector<binding> bindings;std::vector<std::uint32_t> graph;bool reference=false;U canonical=0;std::uint8_t phases=0;};
@@ -98,9 +103,11 @@ struct placement {U offset=0;std::uint32_t recipe=0;bool graph_enabled=true;};
 struct plan {
     U bytes=0;std::vector<recipe> recipes;std::vector<placement> objects,canonical_roots;std::vector<store> patches,object_defaults;std::vector<dynamic_store> dynamic_patches;std::vector<std::pair<bool,std::size_t>> patch_order;
     std::vector<graph_binding> graph;std::vector<dynamic_target> dynamic_targets;std::vector<std::uint32_t> links; // explicit IDs only; no implicit instance table
+    std::vector<U> object_priority; // source-object tree order; not per binding instance
+    std::vector<binding_origin> provenance; // optional, per descriptor, NOT per instance
     std::size_t recipe_operations()const{std::size_t n=0;for(const auto& r:recipes)n+=r.children.size()+r.stores.size()+r.bindings.size()+r.graph.size()+(r.reference?1:0);return n;}
-    void execute(std::span<std::byte> image,execution_metrics* metrics=nullptr)const{
-        if(metrics)*metrics={};
+    void execute(std::span<std::byte> image,execution_metrics* metrics=nullptr,binding_trace* trace=nullptr)const{
+        if(metrics)*metrics={};if(trace)trace->conflicts.clear();
         check(sizeof(void*)==8&&std::endian::native==std::endian::little,"executor requires little-endian x64");check(bytes==image.size(),"image size mismatch");const U base_address=reinterpret_cast<std::uintptr_t>(image.data());check(base_address%8==0&&base_address>0&&bytes<UINT64_MAX-base_address&&base_address+bytes<UINT64_MAX-UINT32_MAX,"image alignment or marker collision");std::fill(image.begin(),image.end(),std::byte{});
         auto range=[&](U p,U n){check(p<=bytes&&n<=bytes-p,"physical range invalid");};
         auto word=[&](U p){range(p,8);U w=0;std::memcpy(&w,image.data()+p,8);return w;};
@@ -110,43 +117,58 @@ struct plan {
         auto pending=[](U v){return v>=UINT64_MAX-UINT32_MAX;};
         auto write=[&](U base,const store& s){const U p=add(base,s.offset);range(p,s.extent);check(s.bytes.size()<=s.extent&&s.mask.size()<=s.extent/8+(s.extent%8!=0),"invalid store payload");if(s.mask.empty()){std::fill_n(image.data()+p,static_cast<std::size_t>(s.extent),std::byte{});if(!s.bytes.empty())std::memcpy(image.data()+p,s.bytes.data(),s.bytes.size());}else for(U i=0;i<s.extent;++i)if(i/8<s.mask.size()&&(static_cast<unsigned char>(s.mask[static_cast<std::size_t>(i/8)])&(1u<<(i%8))))image[static_cast<std::size_t>(p+i)]=i<s.bytes.size()?std::byte(static_cast<unsigned char>(s.bytes[static_cast<std::size_t>(i)])):std::byte{};};
         auto bind_default=[&](U base,const binding& b){const U p=add(base,b.target);if(pending(word(p)))return;put(p,address(b.absolute?b.source:add(base,b.source)));};
-        auto mark=[&](U base,std::uint32_t id){check(id<graph.size(),"invalid graph descriptor");const auto& b=graph[id];if(b.dynamic)return;const U p=b.target_absolute?b.target:add(base,b.target);const U w=word(p);if(w){check(!b.target_absolute&&pending(w)&&w!=UINT64_MAX,"overlapping graph target");return;}put(p,UINT64_MAX-1-id);};
         // Only genuinely dynamic target instances own a sparse runtime record.
-        // Direct targets continue to use descriptor-relative markers in SHM.
+        // Direct targets keep descriptor-relative markers in native storage.
         struct deferred {U origin,target;std::uint32_t descriptor;};
         std::vector<deferred> deferred_instances;
         std::map<std::pair<U,std::uint32_t>,std::size_t> deferred_index;
-        std::unordered_set<U> early_resolved;bool marking_deferred=false;
+        // Existing sparse early-resolution set now retains the original marker.
+        // On a later winning overwrite we can re-resolve source dependencies.
+        std::unordered_map<U,U> early_resolved;bool marking_deferred=false,replay_early=false;
+        auto occurrence=[&](U p,U w)->binding_occurrence{
+            check(pending(w)&&w!=UINT64_MAX,"invalid graph marker");const U id=UINT64_MAX-1-w;
+            if(id<graph.size()){const auto& b=graph[static_cast<std::size_t>(id)];check(!b.dynamic&&p>=b.target&&(!b.target_absolute||p==b.target),"invalid instance origin");return {b.target_absolute?0:p-b.target,static_cast<std::uint32_t>(id)};}
+            const auto i=id-graph.size();check(i<deferred_instances.size(),"invalid deferred marker");const auto& d=deferred_instances[static_cast<std::size_t>(i)];check(d.target==p&&d.descriptor<graph.size(),"invalid deferred origin");return {d.origin,d.descriptor};
+        };
+        auto conflict=[&](U target,binding_occurrence loser,binding_occurrence winner){if(trace&&loser!=winner)trace->conflicts.push_back({target,loser,winner});};
+        // Explicit descriptors were lowered in project preorder + statement order.
+        // Explicit beats Header defaults. Existing owner-first direct structural
+        // precedence remains; distinct structural deferred aliases use later claim.
+        auto instance_priority=[&](U origin){const auto it=std::upper_bound(objects.begin(),objects.end(),origin,[](U p,const placement& x){return p<x.offset;});check(it!=objects.begin(),"structural origin outside objects");const auto slot=static_cast<std::size_t>((it-objects.begin())-1);return object_priority.empty()?U(slot+1):object_priority.at(slot);};
+        auto wins=[&](binding_occurrence incoming,binding_occurrence existing,bool deferred_claim){const bool x=graph[incoming.descriptor].target_absolute,y=graph[existing.descriptor].target_absolute;if(x!=y)return x;if(x)return incoming.descriptor>existing.descriptor;if(!deferred_claim)return false;const auto a=instance_priority(incoming.origin),b=instance_priority(existing.origin);return a==b||a>b;};
+        auto mark=[&](U base,std::uint32_t id){check(id<graph.size(),"invalid graph descriptor");const auto& b=graph[id];if(b.dynamic)return;const U p=b.target_absolute?b.target:add(base,b.target);const U w=word(p);
+            if(w){const auto old=occurrence(p,w);const binding_occurrence incoming{base,id};if(!wins(incoming,old,false)){conflict(p,incoming,old);return;}conflict(p,old,incoming);}
+            put(p,UINT64_MAX-1-id);
+        };
         auto resolve_slot=[&](auto&& self,U p,unsigned depth)->U{
             check(depth<1024,"physical dependency depth");const U w=word(p);if(native(w))return w-base_address;
-            check(w!=UINT64_MAX,"cyclic physical binding");check(pending(w),"null or invalid dereference");const U id=UINT64_MAX-1-w;
-            const graph_binding* binding_ptr=nullptr;U origin=0;
-            if(id<graph.size()){const auto& b=graph[static_cast<std::size_t>(id)];check(!b.dynamic&&p>=b.target&&(!b.target_absolute||p==b.target),"invalid instance origin");binding_ptr=&b;origin=b.target_absolute?0:p-b.target;}
-            else{const auto i=id-graph.size();check(i<deferred_instances.size(),"invalid deferred marker");const auto& d=deferred_instances[static_cast<std::size_t>(i)];check(d.target==p&&d.descriptor<graph.size(),"invalid deferred origin");binding_ptr=&graph[d.descriptor];origin=d.origin;}
-            const auto& b=*binding_ptr;put(p,UINT64_MAX);U q=b.source_absolute?0:origin;for(U delta:b.source.dereferences)q=self(self,add(q,delta),depth+1);q=add(q,b.source.tail);put(p,address(q));if(marking_deferred)early_resolved.insert(p);return q;
+            check(w!=UINT64_MAX,"cyclic physical binding");check(pending(w),"null or invalid dereference");const auto owner=occurrence(p,w);
+            const auto& b=graph[owner.descriptor];put(p,UINT64_MAX);U q=b.source_absolute?0:owner.origin;for(U delta:b.source.dereferences)q=self(self,add(q,delta),depth+1);q=add(q,b.source.tail);put(p,address(q));if(marking_deferred)early_resolved.insert_or_assign(p,w);return q;
         };
-        // Logical selector deduplication is needed only for deferred targets.
-        // It is NOT physical alias deduplication: distinct logical targets
-        // resolving to the same occupied slot must fail like V4.
-        std::map<U,std::set<selector_key>> explicit_dynamic_selectors;
-        auto defer=[&](U origin,std::uint32_t id,const selector_key& prefix,std::set<selector_key>& claimed){
+        // Capture a logical selector's target once in the established deferred
+        // marking phase. Arbitration is by physical slot, not by selector hash.
+        // Target addresses already captured are not retroactively moved. Source
+        // dependency addresses are recalculated after an early winner changes.
+        using selector_claims=std::map<selector_key,U>;
+        std::map<U,selector_claims> explicit_dynamic_selectors;
+        auto defer=[&](U origin,std::uint32_t id,const selector_key& prefix,selector_claims& claimed){
             const auto& b=graph.at(id);if(!b.dynamic)return;const auto& d=dynamic_targets.at(b.dynamic-1);
             selector_key key=prefix;key.insert(key.end(),d.selector.begin(),d.selector.end());
-            if(!claimed.insert(std::move(key)).second){if(metrics)++metrics->duplicate_dynamic_selectors;return;}
-            U target=b.target_absolute?b.target:origin;
-            for(U delta:d.address.dereferences)target=resolve_slot(resolve_slot,add(target,delta),0);
-            target=add(target,d.address.tail);const U stored=word(target);
-            check(!stored||native(stored),"overlapping deferred graph target");
-            // V4 can retain resolution state across marking. Until the rare
-            // early-resolved-then-retargeted case is qualified, fail closed.
-            check(!early_resolved.contains(target),"deferred target aliases early-resolved link");
+            U target=0;const auto previous=claimed.find(key);
+            if(previous!=claimed.end()){if(metrics)++metrics->duplicate_dynamic_selectors;target=previous->second;}
+            else{target=b.target_absolute?b.target:origin;for(U delta:d.address.dereferences)target=resolve_slot(resolve_slot,add(target,delta),0);target=add(target,d.address.tail);claimed.emplace(std::move(key),target);}
+            const U stored=word(target);check(!stored||native(stored)||(pending(stored)&&stored!=UINT64_MAX),"invalid deferred target storage");
+            const auto early=early_resolved.find(target);const U old_marker=pending(stored)?stored:(early==early_resolved.end()?0:early->second);
+            const binding_occurrence incoming{origin,id};
+            if(old_marker){const auto old=occurrence(target,old_marker);if(!wins(incoming,old,previous==claimed.end())){conflict(target,incoming,old);return;}conflict(target,old,incoming);}
+            if(early!=early_resolved.end())replay_early=true;
             check(graph.size()+deferred_instances.size()<UINT32_MAX-1,"deferred marker overflow");
             const auto slot=deferred_instances.size();check(deferred_index.emplace(std::pair{origin,id},slot).second,"duplicate deferred occurrence");
             deferred_instances.push_back({origin,target,id});put(target,UINT64_MAX-1-graph.size()-slot);
         };
         auto finish_graph=[&](U origin,std::uint32_t id){const auto& b=graph.at(id);if(b.dynamic){auto i=deferred_index.find({origin,id});if(i!=deferred_index.end())(void)resolve_slot(resolve_slot,deferred_instances[i->second].target,0);}
             else (void)resolve_slot(resolve_slot,b.target_absolute?b.target:add(origin,b.target),0);};
-        auto defer_walk=[&](auto&& self,std::uint32_t id,U origin,selector_key& prefix,std::set<selector_key>& claimed,unsigned depth)->void{
+        auto defer_walk=[&](auto&& self,std::uint32_t id,U origin,selector_key& prefix,selector_claims& claimed,unsigned depth)->void{
             check(depth<128&&id<recipes.size(),"invalid deferred recipe");const auto& r=recipes[id];if(!(r.phases&16))return;
             for(auto descriptor:r.graph)defer(origin,descriptor,prefix,claimed);
             for(const auto& child:r.children)if(recipes[child.recipe].phases&16)for(U i=0;i<child.count;++i){check(child.kind!=0,"missing deferred selector kind");prefix.emplace_back(child.kind,add(child.ordinal,i));self(self,child.recipe,add(add(origin,child.offset),mul(i,child.stride)),prefix,claimed,depth+1);prefix.pop_back();}
@@ -166,14 +188,15 @@ struct plan {
         for(const auto& s:object_defaults)write(0,s);
         marking_deferred=true;
         for(auto id:links)if(graph[id].dynamic)defer(0,id,{},explicit_dynamic_selectors[graph[id].target]);
-        for(const auto& o:objects)if(o.graph_enabled&&(recipes[o.recipe].phases&16)){selector_key prefix;std::set<selector_key> claimed;if(auto it=explicit_dynamic_selectors.find(o.offset);it!=explicit_dynamic_selectors.end())claimed=std::move(it->second);defer_walk(defer_walk,o.recipe,o.offset,prefix,claimed,0);}
+        for(const auto& o:objects)if(o.graph_enabled&&(recipes[o.recipe].phases&16)){selector_key prefix;selector_claims claimed;if(auto it=explicit_dynamic_selectors.find(o.offset);it!=explicit_dynamic_selectors.end())claimed=std::move(it->second);defer_walk(defer_walk,o.recipe,o.offset,prefix,claimed,0);}
         marking_deferred=false;if(metrics){metrics->deferred_instances=deferred_instances.size();metrics->early_resolutions=early_resolved.size();}
+        if(replay_early)for(const auto& [target,marker]:early_resolved)if(native(word(target)))put(target,marker);
         for(auto id:links)finish_graph(0,id);for(const auto& o:objects)if(o.graph_enabled)walk(walk,o.recipe,o.offset,4,0);
         for(const auto& [dynamic,i]:patch_order){if(!dynamic){write(0,patches.at(i));continue;}const auto& s=dynamic_patches.at(i);U q=s.root;for(U d:s.address.dereferences)q=resolve_slot(resolve_slot,add(q,d),0);write(add(q,s.address.tail),s.value);}
     }
 };
 class compiler {
-    const header_compilation& g;layout_compiler lc;plan out;std::unordered_map<std::uint32_t,std::uint32_t> ids;std::vector<U> where;std::unordered_map<std::uint32_t,U> canonical;std::vector<T> canonical_types;std::unordered_set<std::uint32_t> discovered;
+    const header_compilation& g;layout_compiler lc;plan out;bool capture_provenance;std::unordered_map<std::uint32_t,std::uint32_t> ids;std::vector<U> where;std::unordered_map<std::uint32_t,U> canonical;std::vector<T> canonical_types;std::unordered_set<std::uint32_t> discovered;
     T leaf(T t)const{return unqual(g.types,t);}
     bool pointer(T t)const{auto* d=g.types.derived(leaf(t));return d&&(d->kind==D::pointer||ref(d->kind));}
     bool reference(T t)const{auto* d=g.types.derived(leaf(t));return d&&ref(d->kind);}
@@ -205,7 +228,7 @@ class compiler {
         if(abs_source){if(source.address.dereferences.empty())source.address.tail=add(source_root,source.address.tail);else source.address.dereferences[0]=add(source_root,source.address.dereferences[0]);}
         check(out.graph.size()<UINT32_MAX-1,"graph descriptor overflow");const auto slot=static_cast<std::uint32_t>(out.graph.size());std::uint32_t dynamic=0;U target_offset=add(target_root,target.address.tail);
         if(!target.address.dereferences.empty()){check(!selector.empty()&&out.dynamic_targets.size()<UINT32_MAX,"missing dynamic selector or overflow");target_offset=target_root;out.dynamic_targets.push_back({std::move(target.address),std::move(selector)});dynamic=static_cast<std::uint32_t>(out.dynamic_targets.size());}
-        out.graph.push_back({target_offset,std::move(source.address),abs_target,abs_source,dynamic});return slot;
+        out.graph.push_back({target_offset,std::move(source.address),abs_target,abs_source,dynamic});if(capture_provenance)out.provenance.emplace_back();return slot;
     }
     selector_key dynamic_selector(T root,semantic_endpoint_ref e,const typed_program& p){selector_key out_key;if(!p.address.dereferences.empty())for(const auto& step:endpoint_steps(g,root,e))out_key.emplace_back(static_cast<unsigned>(step.kind),step.value);return out_key;}
     binding declaration_chain(identity_ref id,std::span<const semantic_member> members,const layout& l,std::size_t i){
@@ -229,7 +252,7 @@ class compiler {
                 else {auto x=value(l.members[i],f.type,v);if(!pointer(f.type))r.stores.push_back(std::move(x));}
             }
             for(const auto& op:g.path_program(id)){const auto e=resolve(g,lc,t,semantic_endpoint_ref::path(op.path));if(op.value.kind==V::byte_array){auto b=g.copy_bytes(op);check(!b.empty()&&b.size()==op.value.operand&&b.size()<=lc.get(e.type).size,"invalid Header COPY_BYTES");store s;s.offset=e.offset;s.extent=b.size();s.bytes.assign(reinterpret_cast<const char*>(b.data()),b.size());r.stores.push_back(std::move(s));}else {auto x=value(e.offset,e.type,op.value);if(!pointer(e.type))r.stores.push_back(std::move(x));}}
-            const auto rules=g.binding_program(id);for(const auto& b:rules){auto to=lower(g,lc,t,b.target_path);T source_root=t;U base=0;if(b.static_referent){const auto* o=g.objects.object(g.objects.find_object(b.static_referent));check(o!=nullptr,"missing static referent");source_root=o->type;base=address(b.static_referent);}auto from=lower(g,lc,source_root,b.referent_path);auto selector=dynamic_selector(t,b.target_path,to);r.graph.push_back(graph_rule(std::move(to),std::move(from),false,bool(b.static_referent),0,base,std::move(selector)));}
+            const auto rules=g.binding_program(id);std::uint32_t ordinal=0;for(const auto& b:rules){auto to=lower(g,lc,t,b.target_path);T source_root=t;U base=0;if(b.static_referent){const auto* o=g.objects.object(g.objects.find_object(b.static_referent));check(o!=nullptr,"missing static referent");source_root=o->type;base=address(b.static_referent);}auto from=lower(g,lc,source_root,b.referent_path);auto selector=dynamic_selector(t,b.target_path,to);const auto descriptor=graph_rule(std::move(to),std::move(from),false,bool(b.static_referent),0,base,std::move(selector));r.graph.push_back(descriptor);if(capture_provenance)out.provenance[descriptor]={id,ordinal,UINT32_MAX};++ordinal;}
         }}
         r.phases=static_cast<std::uint8_t>((!r.stores.empty()?1:0)|(!r.bindings.empty()?2:0)|(!r.graph.empty()?4:0)|(r.reference?8:0));
         for(auto descriptor:r.graph)if(out.graph[descriptor].dynamic)r.phases|=16;
@@ -238,7 +261,7 @@ class compiler {
         check(out.recipes.size()<UINT32_MAX,"recipe slot overflow");const auto slot=static_cast<std::uint32_t>(out.recipes.size());out.recipes.push_back(std::move(r));ids.emplace(t.value(),slot);return slot;
     }
 public:
-    explicit compiler(const header_compilation& m):g(m),lc(m.types){}
+    explicit compiler(const header_compilation& m,bool diagnostic_provenance=false):g(m),lc(m.types),capture_provenance(diagnostic_provenance){}
     [[nodiscard]] std::span<const T> canonical_type_order() const noexcept {return canonical_types;}
     plan compile(){check(g.objects.pending_extern_count()==0,"unresolved extern");check(g.objects.object_count()<UINT32_MAX,"object count overflow");where.resize(g.objects.object_count()+1);
         // First place all objects in stable WHERE order. Forward absolute bindings are safe.
@@ -249,7 +272,14 @@ public:
         for(T t:canonical_types)out.canonical_roots.push_back({canonical.at(t.value()),build(t)});
         for(std::uint32_t i=1;i<where.size();++i){const auto* o=g.objects.object(i);out.objects.push_back({where[i],build(o->type),!(o->state&semantic_objects::internal_static)});const auto v=g.objects.construction(i);if(v.kind!=V::zero){auto x=value(where[i],o->type,v);if(!pointer(o->type))out.object_defaults.push_back(std::move(x));}}
         for(const auto& w:g.objects.initializations()){const auto* o=g.objects.object(g.objects.find_object(w.target.object));check(o!=nullptr,"missing initialization object");auto e=lower(g,lc,o->type,w.target.member);if(e.address.dereferences.empty()){out.patch_order.push_back({false,out.patches.size()});out.patches.push_back(value(add(address(w.target.object),e.address.tail),e.type,w.value));}else{out.patch_order.push_back({true,out.dynamic_patches.size()});out.dynamic_patches.push_back({address(w.target.object),std::move(e.address),value(0,e.type,w.value)});}}
-        for(const auto& b:g.objects.explicit_links()){const auto* to=g.objects.object(g.objects.find_object(b.target.object));const auto* from=g.objects.object(g.objects.find_object(b.source.object));check(to&&from,"missing link object");auto target=lower(g,lc,to->type,b.target.member);auto selector=dynamic_selector(to->type,b.target.member,target);out.links.push_back(graph_rule(std::move(target),lower(g,lc,from->type,b.source.member),true,true,address(b.target.object),address(b.source.object),std::move(selector)));}
+        if(!g.binding_object_priority.empty()){check(g.binding_object_priority.size()==out.objects.size(),"object priority size mismatch");out.object_priority=g.binding_object_priority;}
+        const auto explicit_links=g.objects.explicit_links();
+        auto emit=[&](const auto& b,std::uint32_t event){const auto* to=g.objects.object(g.objects.find_object(b.target.object));const auto* from=g.objects.object(g.objects.find_object(b.source.object));check(to&&from,"missing link object");auto target=lower(g,lc,to->type,b.target.member);auto selector=dynamic_selector(to->type,b.target.member,target);const auto descriptor=graph_rule(std::move(target),lower(g,lc,from->type,b.source.member),true,true,address(b.target.object),address(b.source.object),std::move(selector));out.links.push_back(descriptor);if(capture_provenance)out.provenance[descriptor]={{},0,event};};
+        // Actual Project compilation always supplies binding_events. Empty event
+        // tape is allowed only for manually constructed test/consumer graphs.
+        if(g.binding_events.empty()){check(g.source_writes.empty()||explicit_links.empty(),"missing project binding order");for(const auto& b:explicit_links)emit(b,UINT32_MAX);}
+        else{check(g.binding_events.size()==explicit_links.size(),"binding order size mismatch");for(auto event:g.binding_events){check(event<g.source_writes.size(),"binding event index");const auto slot=g.source_writes[event].link_slot;check(slot&&slot<=explicit_links.size(),"binding slot index");emit(explicit_links[slot-1],event);}}
+
         return std::move(out);
     }
 };

@@ -110,6 +110,7 @@ struct header_execution_profile final {
 // Per-statement provenance of explicit overrides. Link slot zero denotes a
 // scalar write. Each link slot is stable across rebinding in this candidate.
 struct source_write_event final {semantic_endpoint target;file_id root;header_location location;std::uint32_t link_slot;bool replaced;};
+struct source_binding_history final {std::uint32_t event;semantic_endpoint source;};
 struct source_warning final {header_location location;bool binding;};
 class header_compilation final {
 public:
@@ -162,6 +163,10 @@ public:
     contribution_log contributions;
     std::vector<header_warning> warnings;
     std::vector<source_write_event> source_writes;
+    // Sparse superseded sources; one effective event per explicit slot.
+    std::vector<source_binding_history> superseded_bindings;
+    std::vector<std::uint32_t> binding_events;
+    std::vector<std::uint64_t> binding_object_priority;
     std::vector<source_warning> source_warnings;
     [[nodiscard]] semantic_type_ref alias(identity_ref id) const noexcept {
         const auto it=derived_aliases.find(id.value());return it==derived_aliases.end()?semantic_type_ref{}:it->second;

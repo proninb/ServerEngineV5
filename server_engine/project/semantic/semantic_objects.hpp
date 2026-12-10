@@ -103,7 +103,7 @@ public:
     [[nodiscard]] server_status initialize(semantic_endpoint,semantic_value,bool& replaced) noexcept;
     // Explicit Source override only. Caller validates typed compatibility;
     // no materialization of implicit Header bindings. Stable 1-based slots.
-    [[nodiscard]] server_status bind(semantic_endpoint source,semantic_endpoint target,std::uint32_t& slot,bool& replaced) noexcept;
+    [[nodiscard]] server_status bind(semantic_endpoint source,semantic_endpoint target,std::uint32_t& slot,bool& replaced,semantic_endpoint* previous=nullptr) noexcept;
     [[nodiscard]] std::uint32_t link_at(semantic_endpoint target) const noexcept;
     [[nodiscard]] const semantic_initialization* initialization_at(semantic_endpoint target) const noexcept;
     [[nodiscard]] std::span<const semantic_link_override> explicit_links() const noexcept{return links;}

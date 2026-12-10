@@ -1,4 +1,5 @@
 #include "header_compiler.hpp"
+#include "binding_priority20b4.hpp"
 #include "../../diagnostics/compiler_diagnostics.hpp"
 #include <algorithm>
 #include <array>
@@ -1083,9 +1084,10 @@ private:
             if(source&&model.objects.initialization_at(to))fail("Source reference binding cannot be represented in G");
             if(!source&&model.objects.link_at(to))fail("Switching a Source pointer between a literal and an address binding is not supported",F::unsupported);
         }
-        bool replaced=false;std::uint32_t link=0;
-        if(source)require(model.objects.bind(from,to,link,replaced),"Source reference binding cannot be represented in G");
+        bool replaced=false;std::uint32_t link=0;semantic_endpoint previous{};
+        if(source)require(model.objects.bind(from,to,link,replaced,&previous),"Source reference binding cannot be represented in G");
         else require(model.objects.initialize(to,value,replaced),"Source initialization cannot be represented in G");
+        if(source&&replaced){if(model.source_writes.size()>=UINT32_MAX)throw std::length_error("binding event overflow");model.superseded_bindings.push_back({static_cast<std::uint32_t>(model.source_writes.size()),previous});}
         model.source_writes.push_back({to,root_file,target.location,link,replaced});
         if(replaced)model.source_warnings.push_back({target.location,source!=nullptr});
     }
@@ -1325,6 +1327,7 @@ server_status compile_project_semantics(const project_configuration& cfg,const f
         }
         if(root!=contextual.roots().size())throw rejected{{},F::semantic,"Contextual root count mismatch"};
         p.finish_source_phase();candidate->objects.finish_programs();
+        binding20b4::finalize(*candidate,cfg);
         for(const auto& w:candidate->source_warnings){
             const auto* file=cfg.find(w.location.file);if(!file)throw status_failure{invalid};
             const auto sid=diagnostics.add_source(file->path,std::string(cfg.snapshot(w.location.file)));

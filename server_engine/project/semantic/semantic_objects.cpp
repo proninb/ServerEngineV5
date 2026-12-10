@@ -138,13 +138,13 @@ const semantic_initialization* semantic_objects::initialization_at(semantic_endp
     auto p=static_cast<std::size_t>(h)&(write_index.size()-1);
     while(write_index[p].slot){const auto i=write_index[p];if(i.fingerprint==fp(h)&&writes[i.slot-1].target==target)return &writes[i.slot-1];p=(p+1)&(write_index.size()-1);}return nullptr;
 }
-server_status semantic_objects::bind(semantic_endpoint source,semantic_endpoint target,std::uint32_t& slot,bool& replaced) noexcept {
+server_status semantic_objects::bind(semantic_endpoint source,semantic_endpoint target,std::uint32_t& slot,bool& replaced,semantic_endpoint* previous) noexcept {
     slot=0;replaced=false;semantic_type_ref from,to;
     if(!endpoint_type(source,from)||!endpoint_type(target,to))return bad;
     auto t=to;const semantic_derived* d;while((d=types.derived(t))&&cv(d->kind))t=d->child;
     if(!d||(d->kind!=semantic_derived_kind::pointer&&d->kind!=semantic_derived_kind::lvalue_reference&&d->kind!=semantic_derived_kind::rvalue_reference))return bad;
     if(initialization_at(target))return bad;
-    if((slot=link_at(target))!=0){links[slot-1].source=source;replaced=true;return ok;}
+    if((slot=link_at(target))!=0){if(previous)*previous=links[slot-1].source;links[slot-1].source=source;replaced=true;return ok;}
     try{if(!room(links,1))return fail;grow(link_index,links.size(),[&](auto i){return hash_target(links[i-1].target);});const auto h=hash_target(target);const auto p=vacant(link_index,h);links.push_back({source,target});slot=static_cast<std::uint32_t>(links.size());link_index[p]={fp(h),slot};return ok;}catch(...){return fail;}
 }
 std::size_t semantic_objects::storage_bytes() const noexcept{return locations.capacity()*sizeof(std::uint32_t)+objects.capacity()*sizeof(semantic_object)+defaults.capacity()*sizeof(semantic_value)+paths.capacity()*sizeof(semantic_path)+path_words.capacity()*sizeof(std::uint32_t)+(path_index.capacity()+program_cache.capacity())*sizeof(path_slot)+write_index.capacity()*sizeof(index_slot)+writes.capacity()*sizeof(semantic_initialization)+link_index.capacity()*sizeof(index_slot)+links.capacity()*sizeof(semantic_link_override);}
