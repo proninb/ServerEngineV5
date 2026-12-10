@@ -5,7 +5,7 @@
 #include "../../diagnostics/compiler_diagnostics.hpp"
 namespace cw::server::physical20b {
 struct binding_site {header_location location{};file_id root{};semantic_endpoint target{},source{};identity_ref owner{},instance{};std::uint32_t event=UINT32_MAX,ordinal=0;};
-struct binding_warning {bool logical=false;U physical_slot=0;binding_site loser,winner;};
+struct binding_warning {bool logical=false;U physical_slot=0;binding_site loser,winner;binding_occurrence loser_occurrence{},winner_occurrence{};bool early_overwrite=false;};
 inline binding_site source_site(const header_compilation& g,std::uint32_t event,semantic_endpoint source){
     const auto& w=g.source_writes.at(event);return {w.location,w.root,w.target,source,{},w.target.object,event,0};
 }
@@ -30,18 +30,19 @@ inline std::vector<binding_warning> collect_binding_warnings(const header_compil
     }
     // Journal entries are decisions, not warnings. Consolidate to the FINAL
     // winner for each physical slot, even if that winner replaced another winner.
-    struct group{binding_occurrence winner;std::vector<binding_occurrence> losers;};
+    struct group{binding_occurrence winner;std::vector<binding_occurrence> losers,early_losers;};
     std::map<U,group> groups;
-    for(const auto& c:trace.conflicts){auto& x=groups[c.target];x.winner=c.winner;if(std::find(x.losers.begin(),x.losers.end(),c.loser)==x.losers.end())x.losers.push_back(c.loser);}
-    for(const auto& [slot,x]:groups)for(auto loser:x.losers)if(loser!=x.winner)result.push_back({false,slot,occurrence_site(g,p,loser),occurrence_site(g,p,x.winner)});
+    for(const auto& c:trace.conflicts){auto& x=groups[c.target];x.winner=c.winner;if(std::find(x.losers.begin(),x.losers.end(),c.loser)==x.losers.end())x.losers.push_back(c.loser);if(c.early_overwrite)x.early_losers.push_back(c.loser);}
+    for(const auto& [slot,x]:groups)for(auto loser:x.losers)if(loser!=x.winner)result.push_back({false,slot,occurrence_site(g,p,loser),occurrence_site(g,p,x.winner),loser,x.winner,std::find(x.early_losers.begin(),x.early_losers.end(),loser)!=x.early_losers.end()});
     return result;
 }
-inline void emit_binding_warnings(const project_configuration& cfg,const std::vector<binding_warning>& warnings,operation_id operation,diagnostic_collection& diagnostics){
+inline void emit_binding_warnings(const project_configuration& cfg,const std::vector<binding_warning>& warnings,operation_id operation,diagnostic_collection& diagnostics,std::span<const char* const> categories={}){
+    check(categories.empty()||categories.size()==warnings.size(),"classification labels mismatch");
     auto location=[&](const binding_site& site){const auto* f=cfg.find(site.location.file);check(f!=nullptr,"binding diagnostic file missing");const auto id=diagnostics.add_source(f->path,std::string(cfg.snapshot(site.location.file)));return diagnostics.locate(id,site.location.range.offset,site.location.range.length);};
     auto tree_path=[&](file_id id){const auto tree=cfg.tree();for(std::size_t i=0;i<tree.size();++i)if(tree[i].file==id){std::vector<std::string_view> names;for(auto k=static_cast<std::uint32_t>(i);k!=no_project_node;k=tree[k].parent)names.push_back(tree[k].name);std::string out;for(auto k=names.rbegin();k!=names.rend();++k){if(!out.empty())out+='/';out+=*k;}return out;}return std::string("file_id=")+std::to_string(id.value());};
     std::size_t warning_id=0;
     for(const auto& w:warnings){++warning_id;const auto detail=w.logical?"Conflicting logical Source bindings; project-tree winner":"Conflicting physical bindings; project-tree winner";
-        auto winner=diagnostic(cw::server::diagnostics::project_duplicate_initialization,operation).location(location(w.winner)).detail(std::string(detail)+"; conflict="+std::to_string(warning_id)+"; tree="+tree_path(w.winner.root)+"; instance WHO="+std::to_string(w.winner.instance.value())).build();
+        auto winner=diagnostic(cw::server::diagnostics::project_duplicate_initialization,operation).location(location(w.winner)).detail(std::string(detail)+(categories.empty()?std::string{}:std::string("; category=")+categories[warning_id-1])+"; conflict="+std::to_string(warning_id)+"; tree="+tree_path(w.winner.root)+"; instance WHO="+std::to_string(w.winner.instance.value())).build();
         diagnostics.emit(std::move(winner));
         auto loser=diagnostic(cw::server::diagnostics::project_duplicate_initialization,operation).location(location(w.loser)).detail("Superseded binding; conflict="+std::to_string(warning_id)+"; tree="+tree_path(w.loser.root)+"; instance WHO="+std::to_string(w.loser.instance.value())).build();loser.severity=diagnostic_severity::note;diagnostics.emit(std::move(loser));
     }

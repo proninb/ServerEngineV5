@@ -92,7 +92,7 @@ struct dynamic_target {address_program address;selector_key selector;};
 struct graph_binding {U target=0;address_program source;bool target_absolute=false,source_absolute=false;std::uint32_t dynamic=0;}; // dynamic is one-based
 struct execution_metrics {U deferred_instances=0,early_resolutions=0,duplicate_dynamic_selectors=0;};
 struct binding_occurrence {U origin=0;std::uint32_t descriptor=0;friend bool operator==(const binding_occurrence&,const binding_occurrence&)=default;};
-struct binding_conflict {U target;binding_occurrence loser,winner;};
+struct binding_conflict {U target;binding_occurrence loser,winner;bool early_overwrite=false;};
 // Optional sparse journal: no source strings, no Diagnostic calls, no SHM changes.
 struct binding_trace {std::vector<binding_conflict> conflicts;};
 struct binding_origin {identity_ref owner;std::uint32_t ordinal=0,event=UINT32_MAX;};
@@ -130,7 +130,7 @@ struct plan {
             if(id<graph.size()){const auto& b=graph[static_cast<std::size_t>(id)];check(!b.dynamic&&p>=b.target&&(!b.target_absolute||p==b.target),"invalid instance origin");return {b.target_absolute?0:p-b.target,static_cast<std::uint32_t>(id)};}
             const auto i=id-graph.size();check(i<deferred_instances.size(),"invalid deferred marker");const auto& d=deferred_instances[static_cast<std::size_t>(i)];check(d.target==p&&d.descriptor<graph.size(),"invalid deferred origin");return {d.origin,d.descriptor};
         };
-        auto conflict=[&](U target,binding_occurrence loser,binding_occurrence winner){if(trace&&loser!=winner)trace->conflicts.push_back({target,loser,winner});};
+        auto conflict=[&](U target,binding_occurrence loser,binding_occurrence winner,bool early_overwrite=false){if(trace&&loser!=winner)trace->conflicts.push_back({target,loser,winner,early_overwrite});};
         // Explicit descriptors were lowered in project preorder + statement order.
         // Explicit beats Header defaults. Existing owner-first direct structural
         // precedence remains; distinct structural deferred aliases use later claim.
@@ -160,7 +160,7 @@ struct plan {
             const U stored=word(target);check(!stored||native(stored)||(pending(stored)&&stored!=UINT64_MAX),"invalid deferred target storage");
             const auto early=early_resolved.find(target);const U old_marker=pending(stored)?stored:(early==early_resolved.end()?0:early->second);
             const binding_occurrence incoming{origin,id};
-            if(old_marker){const auto old=occurrence(target,old_marker);if(!wins(incoming,old,previous==claimed.end())){conflict(target,incoming,old);return;}conflict(target,old,incoming);}
+            if(old_marker){const auto old=occurrence(target,old_marker);if(!wins(incoming,old,previous==claimed.end())){conflict(target,incoming,old);return;}conflict(target,old,incoming,early!=early_resolved.end());}
             if(early!=early_resolved.end())replay_early=true;
             check(graph.size()+deferred_instances.size()<UINT32_MAX-1,"deferred marker overflow");
             const auto slot=deferred_instances.size();check(deferred_index.emplace(std::pair{origin,id},slot).second,"duplicate deferred occurrence");
