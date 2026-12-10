@@ -33,6 +33,23 @@ server_status semantic_objects::add_object(identity_ref id,semantic_type_ref t,s
     if(auto s=find_object(id)){const auto& o=*object(s);if(o.type!=t||(o.state&~mask)!=flags||construction(s)!=v)return bad;out=s;return ok;}
     try{if(!room(objects,1)||((flags&explicit_initial)&&!room(defaults,1)))return fail;if(id.slot()>=locations.size())locations.resize(static_cast<std::size_t>(id.slot())+1);if(flags&explicit_initial){defaults.push_back(v);flags|=static_cast<std::uint32_t>(defaults.size());}objects.push_back({id,t,flags});out=static_cast<std::uint32_t>(objects.size());locations[id.slot()]=out;return ok;}catch(...){return fail;}
 }
+// Pending eligibility is private to the Object Domain. Ordinary zero-state
+// objects cannot be completed through the extern API.
+server_status semantic_objects::declare_extern_object(identity_ref id,semantic_type_ref t,std::uint32_t& out,bool& created) noexcept {
+    out=0;created=false;
+    if(!identities.contains(id)||id.kind()!=identity_kind::object||!types.contains(t))return bad;
+    if(const auto slot=find_object(id)){const auto* entry=object(slot);if(!entry||entry->type!=t)return bad;out=slot;return ok;}
+    const auto status=add_object(id,t,0,{},out);if(status!=ok)return status;
+    try{if(!pending_externs.insert(out).second)return bad;created=true;return ok;}catch(...){return fail;}
+}
+server_status semantic_objects::complete_extern_object(identity_ref id,semantic_type_ref t,std::uint32_t flags,semantic_value v,std::uint32_t& out) noexcept {
+    out=0;
+    if(!identities.contains(id)||id.kind()!=identity_kind::object||!types.contains(t)||(flags!=0&&flags!=explicit_initial)||!valid(v)||(!flags&&v!=semantic_value{}))return bad;
+    const auto slot=find_object(id);if(!slot||slot>objects.size()||!pending_externs.contains(slot))return bad;
+    auto& entry=objects[slot-1];if(entry.type!=t||entry.state!=0)return bad;
+    try{if(flags){if(!room(defaults,1))return fail;defaults.push_back(v);entry.state=flags|static_cast<std::uint32_t>(defaults.size());}
+        pending_externs.erase(slot);out=slot;return ok;}catch(...){return fail;}
+}
 const semantic_path* semantic_objects::path(std::uint32_t s) const noexcept{return s&&s<=paths.size()?&paths[s-1]:nullptr;}
 std::span<const std::uint32_t> semantic_objects::words(std::uint32_t s) const noexcept{auto* p=path(s);return p?std::span<const std::uint32_t>{path_words}.subspan(p->steps.begin,p->steps.count):std::span<const std::uint32_t>{};}
 std::vector<semantic_step> semantic_objects::steps(std::uint32_t s) const {auto w=words(s);std::vector<semantic_step> result;result.reserve(w.size());for(std::size_t i=0;i<w.size();)result.push_back(decode_step(w,i));return result;}
@@ -109,5 +126,26 @@ server_status semantic_objects::initialize(semantic_endpoint target,semantic_val
     const auto h=hash_target(target);if(!write_index.empty()){auto p=static_cast<std::size_t>(h)&(write_index.size()-1);while(write_index[p].slot){auto i=write_index[p];auto& w=writes[i.slot-1];if(i.fingerprint==fp(h)&&w.target==target){replaced=true;if(w.value.kind==semantic_value_kind::byte_patch&&v.kind==semantic_value_kind::byte_patch){replaced=(w.value.operand&v.operand)!=0;std::uint64_t m=0;for(unsigned j=0;j<8;++j)if(v.operand&(1u<<j))m|=std::uint64_t{255}<<(8*j);auto merged=semantic_value::constant(v.kind,(w.value.bits()&~m)|v.bits());merged.operand=w.value.operand|v.operand;v=merged;}w.value=v;return ok;}p=(p+1)&(write_index.size()-1);}}
     try{if(!room(writes,1))return fail;grow(write_index,writes.size(),[&](auto i){return hash_target(writes[i-1].target);});auto p=vacant(write_index,h);writes.push_back({target,v});write_index[p]={fp(h),static_cast<std::uint32_t>(writes.size())};return ok;}catch(...){return fail;}
 }
-std::size_t semantic_objects::storage_bytes() const noexcept{return locations.capacity()*sizeof(std::uint32_t)+objects.capacity()*sizeof(semantic_object)+defaults.capacity()*sizeof(semantic_value)+paths.capacity()*sizeof(semantic_path)+path_words.capacity()*sizeof(std::uint32_t)+(path_index.capacity()+program_cache.capacity())*sizeof(path_slot)+write_index.capacity()*sizeof(index_slot)+writes.capacity()*sizeof(semantic_initialization);}
+// One canonical target -> one stable explicit override slot. No expansion of
+// type-owned binding programs. Checked endpoint shape; caller validates types.
+std::uint32_t semantic_objects::link_at(semantic_endpoint target) const noexcept {
+    if(link_index.empty())return 0;const auto h=hash_target(target);
+    auto p=static_cast<std::size_t>(h)&(link_index.size()-1);
+    while(link_index[p].slot){const auto i=link_index[p];if(i.fingerprint==fp(h)&&links[i.slot-1].target==target)return i.slot;p=(p+1)&(link_index.size()-1);}return 0;
+}
+const semantic_initialization* semantic_objects::initialization_at(semantic_endpoint target) const noexcept {
+    if(write_index.empty())return nullptr;const auto h=hash_target(target);
+    auto p=static_cast<std::size_t>(h)&(write_index.size()-1);
+    while(write_index[p].slot){const auto i=write_index[p];if(i.fingerprint==fp(h)&&writes[i.slot-1].target==target)return &writes[i.slot-1];p=(p+1)&(write_index.size()-1);}return nullptr;
+}
+server_status semantic_objects::bind(semantic_endpoint source,semantic_endpoint target,std::uint32_t& slot,bool& replaced) noexcept {
+    slot=0;replaced=false;semantic_type_ref from,to;
+    if(!endpoint_type(source,from)||!endpoint_type(target,to))return bad;
+    auto t=to;const semantic_derived* d;while((d=types.derived(t))&&cv(d->kind))t=d->child;
+    if(!d||(d->kind!=semantic_derived_kind::pointer&&d->kind!=semantic_derived_kind::lvalue_reference&&d->kind!=semantic_derived_kind::rvalue_reference))return bad;
+    if(initialization_at(target))return bad;
+    if((slot=link_at(target))!=0){links[slot-1].source=source;replaced=true;return ok;}
+    try{if(!room(links,1))return fail;grow(link_index,links.size(),[&](auto i){return hash_target(links[i-1].target);});const auto h=hash_target(target);const auto p=vacant(link_index,h);links.push_back({source,target});slot=static_cast<std::uint32_t>(links.size());link_index[p]={fp(h),slot};return ok;}catch(...){return fail;}
+}
+std::size_t semantic_objects::storage_bytes() const noexcept{return locations.capacity()*sizeof(std::uint32_t)+objects.capacity()*sizeof(semantic_object)+defaults.capacity()*sizeof(semantic_value)+paths.capacity()*sizeof(semantic_path)+path_words.capacity()*sizeof(std::uint32_t)+(path_index.capacity()+program_cache.capacity())*sizeof(path_slot)+write_index.capacity()*sizeof(index_slot)+writes.capacity()*sizeof(semantic_initialization)+link_index.capacity()*sizeof(index_slot)+links.capacity()*sizeof(semantic_link_override);}
 }

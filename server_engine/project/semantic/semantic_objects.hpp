@@ -1,6 +1,7 @@
 /* Shared Header/Source object domain and typed paths. Fresh PUBLISH only. */
 #pragma once
 #include "prepared_types.hpp"
+#include <unordered_set>
 namespace cw::server {
 enum class semantic_step_kind : std::uint8_t {member=1,array_index=2,base=3,dereference=4};
 struct semantic_step final {std::uint64_t value=0;semantic_step_kind kind=semantic_step_kind::member;std::uint8_t reserved[7]{};friend constexpr bool operator==(const semantic_step&,const semantic_step&) noexcept=default;};
@@ -43,6 +44,8 @@ private:
 struct semantic_endpoint final {identity_ref object;semantic_endpoint_ref member;friend constexpr bool operator==(semantic_endpoint,semantic_endpoint) noexcept=default;};
 struct semantic_object final {identity_ref who;semantic_type_ref type;std::uint32_t state=0;};
 struct semantic_initialization final {semantic_endpoint target;semantic_value value;};
+struct semantic_link_override final {semantic_endpoint source,target;};
+static_assert(sizeof(semantic_link_override)==16);
 static_assert(sizeof(semantic_step)==16&&sizeof(semantic_path)==16&&sizeof(semantic_endpoint)==8&&sizeof(semantic_object)==12&&sizeof(semantic_initialization)==24);
 class semantic_objects final {
 public:
@@ -52,6 +55,10 @@ public:
     semantic_objects& operator=(const semantic_objects&)=delete;
     // Slots are stable insertion order; zero is invalid. State carries sparse initial slot.
     [[nodiscard]] server_status add_object(identity_ref,semantic_type_ref,std::uint32_t flags,semantic_value,std::uint32_t& slot) noexcept;
+    // Complete only a privately tracked provisional extern, in-place.
+    [[nodiscard]] server_status declare_extern_object(identity_ref,semantic_type_ref,std::uint32_t& slot,bool& created) noexcept;
+    [[nodiscard]] server_status complete_extern_object(identity_ref,semantic_type_ref,std::uint32_t flags,semantic_value,std::uint32_t& slot) noexcept;
+    [[nodiscard]] std::size_t pending_extern_count() const noexcept{return pending_externs.size();}
     [[nodiscard]] std::uint32_t find_object(identity_ref) const noexcept;
     [[nodiscard]] const semantic_object* object(std::uint32_t slot) const noexcept;
     [[nodiscard]] semantic_value construction(std::uint32_t slot) const noexcept;
@@ -94,6 +101,12 @@ public:
     // Producer supplies an already type-compatible value (V4 add_resolved_initialization contract).
     // Also checks endpoint existence, shape and encoding. No implicit reference binding.
     [[nodiscard]] server_status initialize(semantic_endpoint,semantic_value,bool& replaced) noexcept;
+    // Explicit Source override only. Caller validates typed compatibility;
+    // no materialization of implicit Header bindings. Stable 1-based slots.
+    [[nodiscard]] server_status bind(semantic_endpoint source,semantic_endpoint target,std::uint32_t& slot,bool& replaced) noexcept;
+    [[nodiscard]] std::uint32_t link_at(semantic_endpoint target) const noexcept;
+    [[nodiscard]] const semantic_initialization* initialization_at(semantic_endpoint target) const noexcept;
+    [[nodiscard]] std::span<const semantic_link_override> explicit_links() const noexcept{return links;}
     [[nodiscard]] std::span<const semantic_initialization> initializations() const noexcept{return writes;}
     [[nodiscard]] std::size_t object_count() const noexcept{return objects.size();}
     [[nodiscard]] std::size_t path_count() const noexcept{return paths.size();}
@@ -107,12 +120,15 @@ private:
     std::uint64_t inline_endpoints=0,inline_pairs=0,shared_paths=0,program_paths=0;
     std::vector<std::uint32_t> locations;
     std::vector<semantic_object> objects;
+    std::unordered_set<std::uint32_t> pending_externs; // provisional slots only
     std::vector<semantic_value> defaults;
     std::vector<semantic_path> paths;
     std::vector<std::uint32_t> path_words;
     std::vector<path_slot> path_index,program_cache;
     std::vector<index_slot> write_index;
     std::vector<semantic_initialization> writes;
+    std::vector<index_slot> link_index;
+    std::vector<semantic_link_override> links;
     [[nodiscard]] server_status intern_path_impl(semantic_type_ref,std::span<const semantic_step>,semantic_type_ref,std::uint32_t&,semantic_type_ref&) noexcept;
     [[nodiscard]] server_status append_path(semantic_type_ref,std::span<const semantic_step>,semantic_type_ref,std::uint32_t&) noexcept;
     [[nodiscard]] std::span<const std::uint32_t> words(std::uint32_t) const noexcept;

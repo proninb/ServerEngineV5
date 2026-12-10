@@ -156,6 +156,17 @@ public:
         if(profile){for(const auto& f:record_frames)profile->record_scratch_bytes+=f.capacity_bytes();profile->record_scratch_bytes+=string_buffer.capacity()+override_prefixes.capacity()*sizeof(std::uint64_t)+override_slots.capacity()*sizeof(override_entry)+construction_shapes.capacity()*sizeof(construction_shape_entry);}}
 
     void root(semantic_token_input& stream,file_id file){input=&stream;root_file=file;token={};last={file,{}};static_scope_name={};invalidate_static_lookup();cpp_depth=0;cpp_boundary=true;stream.configure_reuse(this,&parser::reuse_dispatch);advance();scope(ids.root(),false,0);if(!captures.empty())throw status_failure{invalid};}
+    // Finish Header diagnostics before starting Source. New specializations
+    // may produce new pending bindings; already committed ones must not replay.
+    void finish_header_phase(){finish();pending_bindings.clear();source_phase=true;}
+    void finish_source_phase(){source_validate_externs();resolve_pending_bindings();pending_bindings.clear();}
+    void source_root(semantic_token_input& stream,file_id file){
+        input=&stream;root_file=file;token={};last={file,{}};static_scope_name={};invalidate_static_lookup();cpp_depth=0;cpp_boundary=true;
+        // No Header include reuse callback in Source: every Source declaration
+        // must execute in root order, even if it repeats a prior physical file.
+        advance();source_scope(ids.root(),false,0);
+    }
+
 private:
     header_compilation& model;prepared_types& types;identity_space& ids;string_table& strings;
     const project_configuration& config;const frontend_contextual& contextual;std::string* conflict_report;header_execution_profile* profile;
@@ -166,6 +177,7 @@ private:
     std::unordered_map<std::uint32_t,reuse_entry> reuse_cache;
     std::vector<reuse_capture> captures;
     unsigned cpp_depth=0;bool cpp_boundary=true;
+    bool source_phase=false;
     void invalidate_reuse() noexcept {for(auto& c:captures)c.eligible=false;}
     // Compare ordered direct includes against the captured semantic tape. The
     // actual contextual occurrence tree already accounts for per-root once
@@ -338,6 +350,35 @@ private:
         auto h=argument^(std::uint64_t{def.value()}*0x9e3779b97f4a7c15ULL);h^=h>>33;h*=0xff51afd7ed558ccdULL;h^=h>>33;
         return template_hits[static_cast<std::size_t>(h)&(template_hits.size()-1)];
     }
+    // Source context switching occurs only on actual specialization replay.
+    // Never put this guard or its cleanup on the ordinary Header replay stack.
+    template<class Execute>
+#if defined(_MSC_VER)
+    __declspec(noinline)
+#elif defined(__GNUC__) || defined(__clang__)
+    __attribute__((noinline))
+#endif
+    void replay_source_definition(file_id definition_root,Execute& execute){
+        struct definition_root_guard{parser& p;file_id root;string_id static_name;
+            ~definition_root_guard(){p.root_file=root;p.static_scope_name=static_name;p.invalidate_static_lookup();}
+        } saved_context{*this,root_file,static_scope_name};
+        root_file=definition_root;
+        static_scope_name=strings.find("<static-root:"+std::to_string(root_file.value())+">");
+        invalidate_static_lookup();
+        execute();
+    }
+    [[noreturn]]
+#if defined(_MSC_VER)
+    __declspec(noinline)
+#elif defined(__GNUC__) || defined(__clang__)
+    __attribute__((noinline))
+#endif
+    void unknown_type(identity_ref,string_id){
+        if(source_phase&&!replay){
+            fail("Source object must be declared before use (or declared extern)");
+        }
+        fail("Header Parser V2 named type is unknown");
+    }
     resolved_type instantiate(identity_ref& id,identity_ref argument_scope,bool resolve_only=false){
         const auto found=model.templates.find(id.value());if(found==model.templates.end())fail("Type is not a visible template");const auto* def=&found->second;
         const bool alias=def->tokens.front().kind==K::kw_using;if(alias&&resolve_only)fail("Alias templates do not have explicit specializations",F::unsupported);
@@ -355,7 +396,9 @@ private:
         // Same parser, local replay cursor. Restore the argument stream including
         // a pending second '>' of a shift_right token, even on failure.
         struct restore{parser& p;replay_frame* old;canonical_token tok;header_location last;number numeric;string_id literal;~restore(){p.replay=old;p.token=tok;p.last=last;p.replay_number=numeric;p.replay_literal=literal;}} saved{*this,replay,token,last,replay_number,replay_literal};
-        replay=&frame;token={};advance();++model.template_replays;if(alias)using_decl(def->scope);else {auto origin=def->index_origin;for(std::size_t i=0;def->index_parameter&&i<def->parameters.size();++i)if(def->parameters[i].name==def->index_parameter)origin=frame.integers[i];record(def->scope,0,def->index_member,origin);}if(!at(K::invalid))fail("Unexpected tokens after instantiated record",F::syntax);remember();return named_type(id);
+        auto execute=[&]{replay=&frame;token={};advance();++model.template_replays;if(alias)using_decl(def->scope);else {auto origin=def->index_origin;for(std::size_t i=0;def->index_parameter&&i<def->parameters.size();++i)if(def->parameters[i].name==def->index_parameter)origin=frame.integers[i];record(def->scope,0,def->index_member,origin);}if(!at(K::invalid))fail("Unexpected tokens after instantiated record",F::syntax);};
+        if(source_phase)replay_source_definition(def->root,execute);else execute();
+        remember();return named_type(id);
     }
     void template_decl(identity_ref owner){
         header_template_definition def;def.scope=owner;def.root=root_file;advance();expect(K::less,"Expected '<' after template");while(!at(K::greater)){header_template_parameter p;p.type=at(K::kw_typename)||at(K::kw_class);if(!p.type&&!at(K::kw_int))fail("Template parameters support typename/class and int",F::unsupported);advance();p.name=identifier("Expected template parameter name");if(std::any_of(def.parameters.begin(),def.parameters.end(),[&](auto x){return x.name==p.name;}))fail("Duplicate template parameter");if(def.parameters.size()>=32)fail("Template parameter limit exceeded",F::unsupported);def.parameters.push_back(p);advance();if(at(K::greater))break;expect(K::comma,"Expected ',' between template parameters");if(at(K::greater))fail("Trailing comma in template parameters",F::syntax);}
@@ -370,6 +413,7 @@ private:
     identity_ref visible(identity_ref from,string_id name,identity_kind k)const noexcept{header_sample_clock sample(profile?&profile->visible:nullptr);return ids.find_visible(from,name,k,profile?&profile->visible_probes:nullptr,profile?&profile->visible_index_probes:nullptr);}
     identity_ref resolve(identity_ref parent,string_id name,identity_kind k,std::string_view detail){identity_ref x;require(ids.resolve(parent,name,k,x),detail);return x;}
     void contribution(identity_ref id,header_location l,header_contribution_kind k){
+        if(source_phase){model.contributions.push_source({id,root_file,l,k});return;}
         const auto index=model.contributions.size();
         model.contributions.push_back({id,root_file,l,k});
         if(!captures.empty()&&captures.back().eligible){
@@ -406,7 +450,7 @@ private:
         else {const auto name=identifier("Header Parser V2 expected a supported type");auto id=visible(owner,name,identity_kind::type);auto ns=id?identity_ref{}:visible(owner,name,identity_kind::namespace_scope);const auto where=loc();auto sc=id?I::none:scalar_name(strings.get(name));
             if(!id&&sc!=I::none){out.type=types.intrinsic(sc);advance();}
             else if(!id&&!ns&&strings.get(name)=="std"){advance();expect(K::scope,"Expected '::' after std");sc=at(K::identifier)?scalar_name(strings.get(token.identifier),true):I::none;if(sc==I::none)fail("Unsupported std scalar type name",F::unsupported);out.type=types.intrinsic(sc);advance();}
-            else {if(!id&&!ns)fail("Header Parser V2 named type is unknown");advance();if(id&&at(K::scope))ns=visible(owner,name,identity_kind::namespace_scope);while(take(K::scope)){const auto parent=ns?ns:id;if(!parent)fail("Unknown qualified type scope");const auto part=identifier("Expected qualified type name");id=ids.find(parent,part,identity_kind::type);ns=ids.find(parent,part,identity_kind::namespace_scope);advance();}if(!id)fail("Header Parser V2 named type is unknown");out=at(K::less)?instantiate(id,owner):named_type(id);contribution(id,where,header_contribution_kind::dependency);
+            else {if(!id&&!ns)unknown_type(owner,name);advance();if(id&&at(K::scope))ns=visible(owner,name,identity_kind::namespace_scope);while(take(K::scope)){const auto parent=ns?ns:id;if(!parent)fail("Unknown qualified type scope");const auto part=identifier("Expected qualified type name");id=ids.find(parent,part,identity_kind::type);ns=ids.find(parent,part,identity_kind::namespace_scope);advance();}if(!id)fail("Header Parser V2 named type is unknown");out=at(K::less)?instantiate(id,owner):named_type(id);contribution(id,where,header_contribution_kind::dependency);
             }
         }
         return type_tail(out,c,v);
@@ -915,6 +959,344 @@ private:
         for(const auto& item:pending_direct){const auto& o=item.second;auto field=constructor_field(id,strings.find(strings.spelling(item.first)));if(!o.body_assignment||o.member_initializer||o.reference||!field.type||!field.accessible)fail_at(o.location,"Header Parser V2 constructor target is not an accessible unambiguous inherited field");if(!scalar_leaf(field.type)||!types.normalize_enum_constant(field.type,o.enum_owner,o.value)||!compatible(types,field.type,o.value)||o.value.kind>V::real)fail_at(o.location,"Inherited constructor assignment requires a scalar constant",F::unsupported);overrides.push_back({append_selectors(override_steps,std::span<const semantic_step>{field.path}),o.value,field.type});}
         publish_path_program(id,overrides,override_steps,override_bytes);publish_bindings(id,bindings);contribution(id,l,header_contribution_kind::definition);advance();
     }
+    // Source grammar remains separate. Existing Header grammar, type parser,
+    // canonical specialization registry and semantic destinations are shared.
+    semantic_value source_scalar(identity_ref owner,identity_ref& enum_owner){
+        if(at(K::identifier)){
+            if(visible(owner,token.identifier,identity_kind::object))fail("A scalar constant cannot read a Source object value",F::unsupported);
+            return enum_constant(owner,enum_owner);
+        }
+        if(take(K::kw_true))return semantic_value::constant(V::unsigned_integer,1);
+        if(take(K::kw_false)||take(K::kw_nullptr))return {};
+        const bool neg=at(K::minus);if(neg||at(K::plus))advance();
+        if(!at(K::pp_number))fail("Source initializer requires a scalar constant",F::unsupported);
+        const auto text=token.source.spelling;
+        if(text.find_first_of(".eE")!=std::string_view::npos){
+            double value=0;const auto parsed=std::from_chars(text.data(),text.data()+text.size(),value,std::chars_format::general);
+            if(parsed.ec!=std::errc{}||parsed.ptr!=text.data()+text.size())fail("Invalid floating literal",F::unsupported);
+            if(neg)value=-value;advance();return semantic_value::constant(V::real,std::bit_cast<std::uint64_t>(value));
+        }
+        std::uint64_t value=0;const auto parsed=std::from_chars(text.data(),text.data()+text.size(),value,10);
+        if(parsed.ec!=std::errc{}||parsed.ptr!=text.data()+text.size())fail("Only decimal integer literals are supported",F::unsupported);
+        if(neg&&value>(std::uint64_t{1}<<63))fail("Signed integer overflows");
+        advance();return semantic_value::constant(neg?V::signed_integer:V::unsigned_integer,neg?std::uint64_t{0}-value:value);
+    }
+    void source_arrays(resolved_type& t){
+        std::array<std::uint64_t,32> dimensions{};std::size_t count=0;
+        if(t.is_reference&&at(K::l_bracket))fail("Arrays of references are not valid Source object declarations",F::unsupported);
+        while(take(K::l_bracket)){
+            if(count==dimensions.size())fail("Source array declarator has too many dimensions",F::unsupported);
+            if(!at(K::pp_number))fail("Source array bound requires a decimal integer literal",F::syntax);
+            const auto text=token.source.spelling;std::uint64_t n=0;const auto parsed=std::from_chars(text.data(),text.data()+text.size(),n,10);
+            if(parsed.ec!=std::errc{}||parsed.ptr!=text.data()+text.size()||!n)fail("Source array bound must be a positive decimal integer");
+            dimensions[count++]=n;advance();expect(K::r_bracket,"Expected ']' after Source array bound");
+        }
+        while(count)t.type=wrap(t.type,D::bounded_array,dimensions[--count],"Source array type cannot be represented in G");
+    }
+    // Absolute Source endpoint: existing WHO plus normalized typed selectors.
+    // Scratch vectors retain capacity between statements; no textual path keys.
+    struct source_endpoint {
+        identity_ref who; T root,leaf; header_location location;
+        std::vector<semantic_step> steps;
+        void reset(){who={};root={};leaf={};location={};steps.clear();}
+    };
+    source_endpoint source_target,source_referent;
+    K source_peek(){K next=K::invalid;const auto s=input->peek_source_kind(next);if(!succeeded(s))throw status_failure{s};return next;}
+    void source_depth(const source_endpoint& e){if(e.steps.size()>128)fail("Source endpoint too deep",F::unsupported);}
+    void source_deref(source_endpoint& e){
+        const auto selected=selector_type(e.leaf,e.steps);const auto* d=types.derived(selected);
+        if(!d||d->kind!=D::pointer)fail("Dereference requires a pointer");
+        e.steps.push_back({0,semantic_step_kind::dereference,{}});e.leaf=d->child;source_depth(e);
+    }
+    void source_index(source_endpoint& e){
+        auto type=selector_type(e.leaf,e.steps);std::int64_t origin=0;
+        const auto* array=types.derived(type);
+        if(!array||array->kind!=D::bounded_array){
+            index_ancestry.clear();index_selected.clear();T field;
+            if(!indexed_field(type_who(type),index_ancestry,index_selected,field,origin)||!field)fail("Index requires bounded array");
+            e.steps.insert(e.steps.end(),index_selected.begin(),index_selected.end());type=selector_type(field,e.steps);array=types.derived(type);
+        }
+        if(!array||array->kind!=D::bounded_array)fail("Index requires bounded array");
+        advance();const bool negative=take(K::minus);
+        if(!at(K::pp_number))fail("Array index requires decimal integer",F::syntax);
+        const auto text=token.source.spelling;std::int64_t value=0;const auto parsed=std::from_chars(text.data(),text.data()+text.size(),value);
+        if(parsed.ec!=std::errc{}||parsed.ptr!=text.data()+text.size()||value<0)fail("Array index out of range");
+        const auto logical=negative?-value:value;
+        if(logical<origin)fail("Array index out of range");
+        const auto offset=static_cast<std::uint64_t>(logical)-static_cast<std::uint64_t>(origin);
+        if(offset>=array->extent)fail("Array index out of range");
+        e.steps.push_back({offset,semantic_step_kind::array_index,{}});e.leaf=array->child;source_depth(e);
+        advance();expect(K::r_bracket,"Expected ']'");
+    }
+    void source_suffix(source_endpoint& e){
+        while(at(K::dot)||at(K::arrow)||at(K::l_bracket)||(at(K::pp_number)&&token.source.spelling.starts_with('.'))){
+            if(e.steps.size()>=128)fail("Source endpoint too deep",F::unsupported);
+            if(at(K::pp_number))fail("Numeric member selectors are unsupported; use an ordinary C++ member or array index",F::syntax);
+            if(at(K::l_bracket)){source_index(e);continue;}
+            if(at(K::arrow))source_deref(e);
+            const auto t=selector_type(e.leaf,e.steps);const auto owner=type_who(t);const auto* record=types.find(owner);
+            if(!record||!record->defined||record->kind!=semantic_named_kind::record)fail("Member access requires record type");
+            contribution(owner,loc(),header_contribution_kind::dependency);
+            advance();const auto name=identifier("Expected member identifier after '.'");
+            const auto begin=e.steps.size();
+            if(!source_member(owner,name,e.steps,e.leaf))fail("Member not found in Header G");
+            auto defining=owner;
+            for(std::size_t i=begin;i+1<e.steps.size();++i){const auto bases=types.bases(defining);const auto& step=e.steps[i];if(step.kind!=semantic_step_kind::base||step.value>=bases.size())throw status_failure{invalid};defining=bases[static_cast<std::size_t>(step.value)].who;}
+            if(defining!=owner)contribution(defining,loc(),header_contribution_kind::dependency);
+            source_depth(e);e.location=loc();advance();
+        }
+    }
+    void source_read_endpoint(identity_ref owner,source_endpoint& e,identity_ref prebound={},unsigned depth=0,T prebound_type={}){
+        if(depth>=128)fail("Source endpoint too deep",F::unsupported);
+        unsigned stars=0;while(at(K::star)){if(++stars>=128)fail("Source endpoint too deep",F::unsupported);advance();}
+        if(take(K::l_paren)){source_read_endpoint(owner,e,{},depth+1);expect(K::r_paren,"Expected ')' after Source endpoint");source_suffix(e);}
+        else{
+            const auto name=identifier("Expected Source object identifier");const auto who=prebound?prebound:visible(owner,name,identity_kind::object);
+            auto root=prebound_type;
+            if(!root){const auto* obj=model.objects.object(model.objects.find_object(who));if(!obj)fail("Source object is not defined in G");root=obj->type;}
+            e.reset();e.who=who;e.root=e.leaf=root;e.location=loc();contribution(who,e.location,header_contribution_kind::dependency);
+            advance();source_suffix(e);
+        }
+        while(stars--){source_deref(e);}
+    }
+    semantic_endpoint source_canonical(const source_endpoint& e){
+        if(e.steps.size()==1&&e.steps.front().kind==semantic_step_kind::member)
+            return {e.who,semantic_endpoint_ref::member(static_cast<std::uint32_t>(e.steps.front().value))};
+        std::uint32_t slot=0;require(model.objects.intern_resolved_path(e.root,e.steps,e.leaf,slot),"Invalid Source endpoint path");
+        return {e.who,semantic_endpoint_ref::path(slot)};
+    }
+    // Same compatibility and base conversion services as Header binding rules.
+    void source_convert_address(T pointer,source_endpoint& e){
+        if(const auto* r=types.derived(e.leaf);r&&reference(r->kind)){e.steps.push_back({0,semantic_step_kind::dereference,{}});e.leaf=r->child;source_depth(e);}
+        const auto* d=types.derived(without_cv(pointer));
+        if(!d||d->kind!=D::pointer)fail("Address assignment requires a pointer target");
+        if(binding_compatible(d->child,e.leaf,true))return;
+        base_steps.clear();if(!public_base_path(e.leaf,d->child,base_steps)||e.steps.size()+base_steps.size()>128)fail("Pointer base conversion is absent, inaccessible or ambiguous");
+        e.steps.insert(e.steps.end(),base_steps.begin(),base_steps.end());e.leaf=without_cv(d->child);
+    }
+    bool source_pointer(T t) const noexcept {const auto* d=types.derived(without_cv(t));return d&&d->kind==D::pointer;}
+    void source_commit(source_endpoint& target,source_endpoint* source,semantic_value value){
+        const auto to=source_canonical(target);const auto from=source?source_canonical(*source):semantic_endpoint{};
+        if(source_pointer(target.leaf)){
+            // V4 commit_queued wraps a failed binding commit in a generic
+            // semantic diagnostic; the scalar commit retains its detail.
+            if(source&&model.objects.initialization_at(to))fail("Source reference binding cannot be represented in G");
+            if(!source&&model.objects.link_at(to))fail("Switching a Source pointer between a literal and an address binding is not supported",F::unsupported);
+        }
+        bool replaced=false;std::uint32_t link=0;
+        if(source)require(model.objects.bind(from,to,link,replaced),"Source reference binding cannot be represented in G");
+        else require(model.objects.initialize(to,value,replaced),"Source initialization cannot be represented in G");
+        model.source_writes.push_back({to,root_file,target.location,link,replaced});
+        if(replaced)model.source_warnings.push_back({target.location,source!=nullptr});
+    }
+    // Source byte_array uses canonical String Table IDs, NOT Header program
+    // arena offsets. Full writes have no mask; partial writes retain unwritten
+    // constructor cells. All lengths are explicit, including embedded NULs.
+    semantic_value source_byte_value(std::string_view data,std::string_view mask,std::uint64_t extent){
+        if(!extent||extent>(std::numeric_limits<std::uint32_t>::max)()||data.size()>extent||mask.size()>(extent+7)/8)throw status_failure{invalid};
+        while(!data.empty()&&data.back()==0)data.remove_suffix(1);
+        string_id bytes,writes;
+        if(!data.empty())require(strings.intern(data,bytes),"Source byte array data");
+        if(!mask.empty())require(strings.intern(mask,writes),"Source byte array mask");
+        return {bytes.value(),writes.value(),static_cast<std::uint32_t>(extent),V::byte_array};
+    }
+    void source_string_literal(std::string& bytes,std::uint64_t bound){
+        while(at(K::string_literal)){
+            const auto text=token.source.spelling;
+            if(text.size()<2||text.front()!='"'||text.back()!='"')fail("Only narrow string literals are supported",F::unsupported);
+            for(std::size_t i=1;i+1<text.size();++i){
+                unsigned char b=static_cast<unsigned char>(text[i]);
+                if(b=='\\'){
+                    if(++i+1>=text.size())fail("Incomplete string escape",F::syntax);
+                    switch(text[i]){
+                    case 'n':b=10;break;case 'r':b=13;break;case 't':b=9;break;
+                    case '\\':b='\\';break;case '"':b='"';break;case '\'':b='\'';break;
+                    case 'a':b=7;break;case 'b':b=8;break;case 'f':b=12;break;case 'v':b=11;break;
+                    default:{
+                        const auto digit=[](char c,bool hex){return (c>='0'&&c<=(hex?'9':'7'))||(hex&&((c>='a'&&c<='f')||(c>='A'&&c<='F')));};
+                        const bool hex=text[i]=='x';
+                        if(!hex&&!digit(text[i],false))fail("Unsupported Source string escape",F::unsupported);
+                        const std::size_t begin=hex?i+1:i;auto end=begin;
+                        while(end+1<text.size()&&digit(text[end],hex)&&(hex||end-begin<3))++end;
+                        if(end==begin)fail("Empty hexadecimal string escape",F::syntax);
+                        unsigned code=0;const auto parsed=std::from_chars(text.data()+begin,text.data()+end,code,hex?16:8);
+                        if(parsed.ec!=std::errc{}||parsed.ptr!=text.data()+end||code>255)fail("String escape exceeds byte range");
+                        b=static_cast<unsigned char>(code);i=end-1;break;
+                    }}
+                }
+                if(bytes.size()+1>=bound)fail("String exceeds char array bound");
+                bytes.push_back(static_cast<char>(b));
+            }
+            advance();
+        }
+    }
+    void source_byte_commit(semantic_endpoint to,header_location where,semantic_value v,bool partial,bool overwritten){
+        bool replaced=false;
+        require(model.objects.initialize(to,v,replaced),"Source initialization cannot be represented in G");
+        if(partial)replaced=overwritten;
+        model.source_writes.push_back({to,root_file,where,0,replaced});
+        if(replaced)model.source_warnings.push_back({where,false});
+    }
+    void source_assign_string(source_endpoint& target){
+        const auto* array=types.derived(without_cv(target.leaf));
+        if(!array||array->kind!=D::bounded_array||!array->extent||array->child!=types.intrinsic(I::char_type))fail("String initializer requires bounded char array");
+        const auto extent=array->extent;
+        std::string data;source_string_literal(data,extent);
+        if(!at(K::semicolon))fail("Expected ';' after string",F::syntax);
+        const auto to=source_canonical(target);
+        source_byte_commit(to,target.location,source_byte_value(data,{},extent),false,false);
+    }
+    bool source_char_scalar(T type,semantic_value v) const noexcept{
+        if(type!=types.intrinsic(I::char_type))return false;
+        if(v.kind==V::zero)return true;
+        if(v.kind==V::unsigned_integer)return v.bits()<=255;
+        if(v.kind==V::signed_integer){const auto n=std::bit_cast<std::int64_t>(v.bits());return n>=-128&&n<=127;}
+        return false;
+    }
+    // Cold path, triggered only for a scalar char array element. Re-resolve
+    // the parent with the checked resolver, not a guessed type/ordinal.
+    void source_edit_char(source_endpoint& target,semantic_value v){
+        const auto index=target.steps.back().value;target.steps.pop_back();
+        T parent;
+        if(!model.objects.resolve_path(target.root,target.steps,parent))throw status_failure{invalid};
+        const auto* array=types.derived(parent);
+        if(!array||array->kind!=D::bounded_array||array->child!=types.intrinsic(I::char_type)||index>=array->extent||array->extent>(std::numeric_limits<std::uint32_t>::max)())throw status_failure{invalid};
+        const auto extent=array->extent;target.leaf=parent;
+        const auto to=source_canonical(target);
+        const auto* old=model.objects.initialization_at(to);
+        if(old&&(old->value.kind!=V::byte_array||old->value.operand!=extent))throw status_failure{invalid};
+        // Copy both strings before interning, since insertion may invalidate
+        // borrowed String Table views. No pointer to a mutable G row escapes.
+        std::string data=old&&old->value.low?std::string(strings.spelling(old->value.low)):std::string{};
+        const bool full=old&&!old->value.high;
+        std::string mask=old&&old->value.high?std::string(strings.spelling(old->value.high)):std::string{};
+        const auto i=static_cast<std::size_t>(index);const auto bit=1u<<(i%8);
+        const bool overwritten=full||(i/8<mask.size()&&(static_cast<unsigned char>(mask[i/8])&bit));
+        if(i>=data.size())data.resize(i+1,0);
+        data[i]=static_cast<char>(static_cast<unsigned char>(v.bits()));
+        if(!full){if(i/8>=mask.size())mask.resize(i/8+1,0);mask[i/8]=static_cast<char>(static_cast<unsigned char>(mask[i/8])|bit);}
+        source_byte_commit(to,target.location,source_byte_value(data,mask,extent),true,overwritten);
+    }
+    void source_assignment(identity_ref owner,identity_ref prebound={},T prebound_type={}){
+        auto& target=source_target;auto& source=source_referent;source_read_endpoint(owner,target,prebound,0,prebound_type);
+        const auto* q=types.derived(target.leaf);if(q&&q->kind==D::const_qualified)fail("Source assignment cannot modify a const object");
+        expect(K::assign,"Expected '=' after Source target");
+        if(take(K::ampersand)){
+            source_read_endpoint(owner,source);source_convert_address(target.leaf,source);
+            if(!at(K::semicolon))fail("Expected ';' after pointer address assignment",F::syntax);
+            source_commit(target,&source,{});
+        }else if(q&&q->kind==D::pointer&&(at(K::identifier)||at(K::star)||at(K::l_paren))){
+            source_read_endpoint(owner,source);
+            const auto* array=types.derived(without_cv(source.leaf));
+            if(array&&reference(array->kind))array=types.derived(without_cv(array->child));
+            if(array&&array->kind==D::bounded_array){(void)selector_type(source.leaf,source.steps);source.steps.push_back({0,semantic_step_kind::array_index,{}});source.leaf=array->child;source_depth(source);}
+            else source_deref(source);
+            source_convert_address(target.leaf,source);
+            if(!at(K::semicolon))fail("Expected ';' after pointer assignment",F::syntax);
+            source_commit(target,&source,{});
+        }else if(const auto* ref=types.derived(target.leaf);ref&&reference(ref->kind)){
+            const auto referent=ref->child;source_read_endpoint(owner,source);
+            if(!binding_compatible(referent,source.leaf,false)){
+                const auto pointer=wrap(referent,D::pointer,0,"Reference conversion type");source_convert_address(pointer,source);
+                if(!binding_compatible(referent,source.leaf,false))fail("Reference link types differ");
+            }
+            if(!at(K::semicolon))fail("Expected ';' after Source link",F::syntax);
+            source_commit(target,&source,{});
+        }else{
+            if(at(K::string_literal)){source_assign_string(target);advance();return;}
+            identity_ref enum_owner;const auto value=source_scalar(owner,enum_owner);
+            if(!at(K::semicolon))fail("Expected ';' after Source value",F::syntax);
+            if(!types.normalize_enum_constant(target.leaf,enum_owner,value)||!compatible(types,target.leaf,value))fail("Source initializer type mismatch");
+            if(target.leaf==types.intrinsic(I::char_type)&&!target.steps.empty()&&target.steps.back().kind==semantic_step_kind::array_index&&source_char_scalar(target.leaf,value))source_edit_char(target,value);
+            else source_commit(target,nullptr,value);
+        }
+        advance();
+    }
+    // Parser retains only the first location of each unresolved extern.
+    // Object Domain independently owns the pending-slot eligibility check.
+    std::unordered_map<std::uint32_t,header_location> source_externs;
+    void source_validate_externs() const {
+        if(source_externs.size()!=model.objects.pending_extern_count())throw status_failure{invalid};
+        const header_location* earliest=nullptr;
+        for(const auto& item:source_externs){const auto& at=item.second;
+            if(!earliest||at.file.value()<earliest->file.value()||
+                (at.file==earliest->file&&at.range.offset<earliest->range.offset))earliest=&at;
+        }
+        if(earliest)fail_at(*earliest,"Source extern object has no definition");
+    }
+    void source_object(identity_ref owner,bool is_extern=false){
+        const auto declaration=loc();auto t=parse_type(owner);
+        if(!types.contains(t.type))fail_at(declaration,"Source object requires a concrete type");
+        if(without_cv(t.type)==types.intrinsic(I::void_type))fail("Source objects cannot have void type");
+        const auto where=loc();const auto name=identifier("Expected object name");advance();source_arrays(t);
+        if(is_extern&&(at(K::assign)||at(K::l_brace)))fail("Extern Source object cannot have an initializer",F::unsupported);
+        // Address initializers use the same absolute endpoint/commit contract.
+        semantic_value value{};identity_ref enum_owner{};bool explicit_value=false,address=false;
+        const bool assigned=take(K::assign);const bool braces=take(K::l_brace);
+        if(assigned||braces){
+            if(!braces||!at(K::r_brace)){
+                if(take(K::ampersand)){source_read_endpoint(owner,source_referent);source_convert_address(t.type,source_referent);address=true;}
+                else{if(at(K::string_literal))fail("Source initializer requires a scalar constant",F::unsupported);if(t.is_reference)fail("Source declaration initializer outside 15B scalar/address subset",F::unsupported);
+                    value=source_scalar(owner,enum_owner);explicit_value=true;}
+            }
+            if(braces)expect(K::r_brace,"Expected '}' after object initializer");
+        }
+        if(!at(K::semicolon))fail("Expected ';' after object",F::syntax);
+        if(explicit_value&&(!types.normalize_enum_constant(t.type,enum_owner,value)||!compatible(types,t.type,value)))fail("Object initializer type mismatch");
+        const auto id=resolve(owner,name,identity_kind::object,"Source object identity");
+        const auto existing=model.objects.find_object(id);std::uint32_t slot=0;
+        const auto flags=explicit_value?semantic_objects::explicit_initial:0u;
+        if(is_extern){
+            bool created=false;
+            require(model.objects.declare_extern_object(id,t.type,slot,created),existing?"Extern Source object type conflicts with existing WHO":"Cannot register extern Source WHO");
+            if(created&&!source_externs.emplace(id.value(),declaration).second)throw status_failure{invalid};
+            advance();return; // no definition contribution for extern
+        }
+        if(existing){
+            const auto it=source_externs.find(id.value());
+            if(it==source_externs.end())fail("Duplicate Source object definition");
+            require(model.objects.complete_extern_object(id,t.type,flags,value,slot),"Source definition conflicts with extern WHO");source_externs.erase(it);
+        }else require(model.objects.add_object(id,t.type,flags,value,slot),"Source object conflicts with existing G");
+        contribution(id,where,header_contribution_kind::object);
+        if(address){source_target.reset();source_target.who=id;source_target.root=source_target.leaf=t.type;source_target.location=declaration;source_commit(source_target,&source_referent,{});}
+        advance();
+    }
+    void source_scope(identity_ref owner,bool closing,unsigned depth){
+        if(depth>=256)fail("Source namespace nesting exceeds supported depth",F::unsupported);
+        // One positive, unambiguous target in this invocation only. No retained
+        // object pointer, no RHS reuse, no cache across declaration/namespace.
+        struct target_context {string_id name;identity_ref who;T type;};
+        target_context previous{};
+        while(!at(K::invalid)){
+            if(at(K::identifier)&&previous.who&&previous.name==token.identifier){
+                source_assignment(owner,previous.who,previous.type);continue;
+            }
+            previous={};
+            if(closing&&take(K::r_brace))return;
+            if(take(K::semicolon))continue;
+            if(take(K::kw_namespace)){
+                const auto name=identifier("Expected Source namespace name");const auto ns=resolve(owner,name,identity_kind::namespace_scope,"Source namespace identity");
+                advance();expect(K::l_brace,"Expected '{' after Source namespace");source_scope(ns,true,depth+1);continue;
+            }
+            if(take(K::kw_extern)){source_object(owner,true);continue;}
+            if(at(K::star)||at(K::l_paren)){source_assignment(owner);continue;}
+            if(at(K::identifier)){
+                const auto name=token.identifier;const auto target=visible(owner,name,identity_kind::object);
+                if(target){
+                    bool declaration=false;
+                    const bool ambiguous=bool(visible(owner,name,identity_kind::type))||bool(visible(owner,name,identity_kind::namespace_scope));
+                    if(ambiguous){
+                        const auto next=source_peek();declaration=next!=K::dot&&next!=K::l_bracket&&next!=K::assign;
+                    }
+                    if(!declaration){source_assignment(owner,target);if(!ambiguous)previous={name,target,source_target.root};continue;}
+                }
+            }
+            if(at(K::kw_template)||at(K::kw_struct)||at(K::kw_class)||at(K::kw_union)||at(K::kw_typedef)||at(K::kw_using)||at(K::kw_enum)||at(K::kw_static))fail("Source supports only declared objects, assignments, links and namespaces in 15B",F::unsupported);
+            if(!builtin(kind())&&!at(K::identifier)&&!at(K::kw_const)&&!at(K::kw_volatile))fail("Source statement outside 15B subset",F::unsupported);
+            source_object(owner);
+        }
+        if(closing)fail("Expected '}' after Source namespace",F::syntax);
+    }
     void scope(identity_ref owner,bool closing,unsigned depth){if(depth>256)fail("Header Parser V2 namespace nesting exceeds supported depth",F::unsupported);while(!at(K::invalid)){if(closing&&take(K::r_brace))return;if(take(K::semicolon))continue;switch(kind()){
         case K::kw_namespace:{advance();const auto n=identifier("Header Parser V2 expected a namespace name");auto id=resolve(owner,n,identity_kind::namespace_scope,"Header Parser V2 namespace identity could not be resolved");advance();expect(K::l_brace,"Header Parser V2 expected '{' after namespace name");scope(id,true,depth+1);break;}
         case K::kw_typedef:typedef_decl(owner);break;case K::kw_using:using_decl(owner);break;case K::kw_enum:enumeration(owner);break;case K::kw_static:static_decl(owner);break;case K::kw_struct:case K::kw_class:case K::kw_union:record(owner,depth);break;
@@ -922,6 +1304,38 @@ private:
         if(closing)fail("Header Parser V2 expected closing '}'",F::syntax);
     }
 };
+}
+// No second semantic model. The only publish point is after both phases.
+server_status compile_project_semantics(const project_configuration& cfg,const frontend_physical& physical,const frontend_contextual& contextual,operation_id operation,diagnostic_collection& diagnostics,std::unique_ptr<header_compilation>& out,project_semantic_profile* timing){
+    out.reset();if(timing)*timing={};
+    using clock=std::chrono::steady_clock;
+    try{
+        const auto begin=clock::now();auto candidate=std::make_unique<header_compilation>();parser p(*candidate,cfg,contextual,nullptr,nullptr);
+        std::size_t root=0;
+        for(auto id:cfg.headers()){
+            if(root>=contextual.roots().size()||contextual.roots()[root].file!=id)throw rejected{{id,{}},F::semantic,"Header root ordering mismatch"};
+            semantic_token_input input(cfg,physical,contextual,contextual.roots()[root++],candidate->strings);p.root(input,id);
+        }
+        p.finish_header_phase();candidate->objects.finish_programs();
+        const auto header_end=clock::now();
+        if(timing){timing->header_ms=std::chrono::duration<double,std::milli>(header_end-begin).count();timing->header_objects=candidate->objects.object_count();timing->header_types=candidate->types.size();timing->header_template_replays=candidate->template_replays;}
+        for(auto id:cfg.sources()){
+            if(root>=contextual.roots().size()||contextual.roots()[root].file!=id)throw rejected{{id,{}},F::semantic,"Source root ordering mismatch"};
+            semantic_token_input input(cfg,physical,contextual,contextual.roots()[root++],candidate->strings);p.source_root(input,id);
+        }
+        if(root!=contextual.roots().size())throw rejected{{},F::semantic,"Contextual root count mismatch"};
+        p.finish_source_phase();candidate->objects.finish_programs();
+        for(const auto& w:candidate->source_warnings){
+            const auto* file=cfg.find(w.location.file);if(!file)throw status_failure{invalid};
+            const auto sid=diagnostics.add_source(file->path,std::string(cfg.snapshot(w.location.file)));
+            diagnostics.emit(diagnostic(cw::server::diagnostics::project_duplicate_initialization,operation)
+                .location(diagnostics.locate(sid,w.location.range.offset,w.location.range.length))
+                .detail(w.binding?"Duplicate Source reference binding; last binding wins":"Duplicate Source initializer; last value wins").build());
+        }
+        if(timing)timing->source_ms=std::chrono::duration<double,std::milli>(clock::now()-header_end).count();
+        out=std::move(candidate);return server_status::success;
+    }catch(const rejected& e){try{if(const auto* file=cfg.find(e.location.file)){const auto s=diagnostics.add_source(file->path,std::string(cfg.snapshot(e.location.file)));emit_compiler_failure(diagnostics,operation,e.kind,diagnostics.locate(s,e.location.range.offset,e.location.range.length),e.detail);}else emit_compiler_failure(diagnostics,operation,e.kind,{},e.detail);}catch(...){return server_status::io_error;}return invalid;}
+    catch(const status_failure& e){return e.status;}catch(...){return server_status::io_error;}
 }
 server_status compile_headers(const project_configuration& cfg,const frontend_physical& physical,const frontend_contextual& contextual,operation_id operation,diagnostic_collection& diagnostics,std::unique_ptr<header_compilation>& out,std::string* conflict_report,semantic_program_mode mode,header_execution_profile* profile){
     // The accepted new compilation owns the only current Header result.

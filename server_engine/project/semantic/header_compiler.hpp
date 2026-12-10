@@ -6,12 +6,61 @@
 #include "semantic_objects.hpp"
 #include "semantic_input.hpp"
 #include <memory>
+#include <algorithm>
+#include <stdexcept>
 #include <string>
 #include <unordered_map>
 namespace cw::server {
 struct header_location final { file_id file; source_range range; };
 enum class header_contribution_kind : std::uint8_t {declaration,definition,alias,object,dependency};
 struct header_contribution final { identity_ref who; file_id root; header_location location; header_contribution_kind kind; };
+// Header tape stays contiguous and indexable. Source uses compact fixed blocks
+// and runs of identical root/physical-file pairs. All event fields survive.
+class contribution_log final {
+    struct packed_event {identity_ref who; source_range range; header_contribution_kind kind;};
+    static_assert(sizeof(packed_event)==16);
+    struct location_run {std::size_t begin;file_id root,file;};
+    static constexpr std::size_t block_size=4096;
+    std::vector<header_contribution> header;
+    std::vector<std::unique_ptr<packed_event[]>> blocks;
+    std::vector<location_run> runs;
+    std::size_t count=0;
+    [[nodiscard]] header_contribution source_at(std::size_t i,std::size_t run) const noexcept {
+        const auto& x=blocks[i/block_size][i%block_size];const auto& r=runs[run];
+        return {x.who,r.root,{r.file,x.range},x.kind};
+    }
+public:
+    void push_back(header_contribution c){
+        if(count)throw std::logic_error("Header contribution after Source start");
+        header.push_back(c);
+    }
+    void push_source(header_contribution c){
+        // Allocation failure aborts the entire fresh candidate; no partial G published.
+        if(count%block_size==0)blocks.push_back(std::make_unique<packed_event[]>(block_size));
+        if(runs.empty()||runs.back().root!=c.root||runs.back().file!=c.location.file)
+            runs.push_back({count,c.root,c.location.file});
+        blocks[count/block_size][count%block_size]={c.who,c.location.range,c.kind};++count;
+    }
+    [[nodiscard]] std::size_t size() const noexcept{return header.size()+count;}
+    [[nodiscard]] std::size_t capacity_bytes() const noexcept{return header.capacity()*sizeof(header_contribution)+blocks.capacity()*sizeof(std::unique_ptr<packed_event[]>)+blocks.size()*block_size*sizeof(packed_event)+runs.capacity()*sizeof(location_run);}
+    [[nodiscard]] header_contribution operator[](std::size_t i) const noexcept {
+        if(i<header.size())return header[i];
+        i-=header.size();
+        const auto it=std::upper_bound(runs.begin(),runs.end(),i,[](std::size_t n,const location_run& r){return n<r.begin;});
+        return source_at(i,static_cast<std::size_t>(it-runs.begin()-1));
+    }
+    class iterator final {
+        const contribution_log* log;std::size_t index,run=0;
+    public:
+        iterator(const contribution_log* p,std::size_t i):log(p),index(i){}
+        header_contribution operator*() const noexcept {return index<log->header.size()?log->header[index]:log->source_at(index-log->header.size(),run);}
+        iterator& operator++() noexcept {++index;if(index>=log->header.size()&&run+1<log->runs.size()&&log->runs[run+1].begin==index-log->header.size())++run;return *this;}
+        bool operator==(const iterator& other) const noexcept{return log==other.log&&index==other.index;}
+    };
+    [[nodiscard]] iterator begin() const noexcept{return {this,0};}
+    [[nodiscard]] iterator end() const noexcept{return {this,size()};}
+};
+
 struct header_warning final { header_location location; }; // duplicate identical using alias (2035)
 // Only template bodies are retained; ordinary declarations remain streaming.
 // Locations refer to the original Project file catalog, not replay storage.
@@ -58,6 +107,10 @@ struct header_execution_profile final {
     std::uint64_t visible_probes=0,visible_index_probes=0,replay_tokens=0,member_names=0,record_index_grows=0;
     std::uint64_t record_scratch_frames=0,record_scratch_reuses=0,record_scratch_bytes=0;
 };
+// Per-statement provenance of explicit overrides. Link slot zero denotes a
+// scalar write. Each link slot is stable across rebinding in this candidate.
+struct source_write_event final {semantic_endpoint target;file_id root;header_location location;std::uint32_t link_slot;bool replaced;};
+struct source_warning final {header_location location;bool binding;};
 class header_compilation final {
 public:
     explicit header_compilation(semantic_program_mode mode=semantic_program_mode::direct):identities(strings),types(strings,identities),objects(types,identities,mode){}
@@ -106,8 +159,10 @@ public:
         const auto it=binding_programs.find(id.value());
         return it==binding_programs.end()?std::span<const header_binding_rule>{}:std::span<const header_binding_rule>{it->second};
     }
-    std::vector<header_contribution> contributions;
+    contribution_log contributions;
     std::vector<header_warning> warnings;
+    std::vector<source_write_event> source_writes;
+    std::vector<source_warning> source_warnings;
     [[nodiscard]] semantic_type_ref alias(identity_ref id) const noexcept {
         const auto it=derived_aliases.find(id.value());return it==derived_aliases.end()?semantic_type_ref{}:it->second;
     }
@@ -116,5 +171,14 @@ public:
 // Releases the old Header result before compilation; failure leaves out empty.
 // The full PP/semantic failure precedence and grammar are not yet qualified.
 // Source roots are untouched; no Server lifecycle or artifact publication here.
+// Unified 15B entry point. Source declarations and explicit overrides; any unsupported Source
+// statement fails closed. A failure in either phase leaves no current G.
+// Existing Header-only API remains available for qualification and tooling.
+struct project_semantic_profile final {
+    double header_ms=0,source_ms=0;
+    std::size_t header_objects=0,header_types=0;
+    std::uint64_t header_template_replays=0;
+};
+[[nodiscard]] server_status compile_project_semantics(const project_configuration&,const frontend_physical&,const frontend_contextual&,operation_id,diagnostic_collection&,std::unique_ptr<header_compilation>&,project_semantic_profile* timing=nullptr);
 [[nodiscard]] server_status compile_headers(const project_configuration&,const frontend_physical&,const frontend_contextual&,operation_id,diagnostic_collection&,std::unique_ptr<header_compilation>&,std::string* conflict_report=nullptr,semantic_program_mode mode=semantic_program_mode::direct,header_execution_profile* profile=nullptr);
 }

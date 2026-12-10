@@ -30,6 +30,14 @@ public:
         const frontend_contextual& contextual,const frontend_root& root,string_table& strings,header_input_profile* metrics=nullptr) noexcept
         : cursor(cfg,physical,contextual,root),strings(strings),profile(metrics){}
     void configure_reuse(void* context,frontend_token_cursor::reuse_callback callback) noexcept {cursor.configure_reuse(context,callback);}
+    // Only Source dispatch calls this, on an object/type name collision.
+    // A cursor copy borrows immutable spans; never intern or execute callbacks.
+    [[nodiscard]] server_status peek_source_kind(token_kind& kind) const noexcept {
+        kind=token_kind::invalid;if(!succeeded(status))return status;
+        auto copy=cursor;copy.configure_reuse(nullptr,nullptr);frontend_semantic_token next{};
+        if(copy.next(next)){kind=next.physical.kind;return server_status::success;}
+        return copy.valid()?server_status::success:server_status::project_artifact_invalid;
+    }
     // EOF: success with invalid kind. Failure is sticky. No speculative WHO.
     [[nodiscard]] server_status next(canonical_token& out) noexcept {
         out.identifier={};

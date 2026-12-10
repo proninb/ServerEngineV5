@@ -1,4 +1,5 @@
 #include "project/semantic/header_compiler.hpp"
+#include "project/physical/structural_physical20b.hpp"
 #include "filesystem_path.hpp"
 #include <algorithm>
 #include <chrono>
@@ -11,6 +12,71 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <charconv>
+#include <optional>
+#include <unordered_map>
+#include <unordered_set>
+#include <map>
+#include <utility>
+// Diagnostic-only normalization. No G mutation, global Graph, or production dependency.
+namespace audit15c {
+inline std::string hex(std::string_view s){static constexpr char alphabet[]="0123456789abcdef";std::string out;out.reserve(s.size()*2);for(unsigned char c:s){out+=alphabet[c>>4];out+=alphabet[c&15];}return out;}
+inline std::string escaped(std::string_view s){std::string out;for(unsigned char c:s){if(c=='%'||c=='\t'||c=='\r'||c=='\n'||c==0){out+='%';out+=hex(std::string_view(reinterpret_cast<const char*>(&c),1));}else out+=static_cast<char>(c);}return out;}
+inline std::string path_name(const std::filesystem::path& p){const auto u=p.lexically_normal().generic_u8string();return std::string(u.begin(),u.end());}
+inline std::uint32_t slot_text(std::string_view name,std::string_view prefix){if(!name.starts_with(prefix)||name.back()!='>')throw std::runtime_error("invalid internal WHO spelling");const auto text=name.substr(prefix.size(),name.size()-prefix.size()-1);std::uint32_t id=0;auto r=std::from_chars(text.data(),text.data()+text.size(),id);if(r.ec!=std::errc{}||r.ptr!=text.data()+text.size()||!id)throw std::runtime_error("invalid internal WHO slot");return id;}
+template<class Ids,class Strings,class FilePath> class names {
+    const Ids& ids;const Strings& strings;FilePath file_path;std::vector<std::string> cache;
+public:
+    names(const Ids& i,const Strings& s,FilePath p):ids(i),strings(s),file_path(p),cache(i.size()+1){}
+    template<class Who> const std::string& get(Who id,unsigned depth=0){
+        if(!id||id.slot()>=cache.size()||depth>=256)throw std::runtime_error("invalid WHO/depth in audit");
+        auto& value=cache[id.slot()];if(id==ids.root())return value;if(!value.empty())return value;
+        cw::server::identity_record r;if(!ids.record(id,r))throw std::runtime_error("WHO record unavailable");auto spelling=strings.get(r.name);std::string normalized;
+        if(spelling.starts_with("<static-root:")){normalized="<static-file:"+hex(file_path(slot_text(spelling,"<static-root:")))+">";}
+        else if(spelling.starts_with("<literal:")){auto n=slot_text(spelling,"<literal:");if(n>strings.size())throw std::runtime_error("literal WHO outside string table");normalized="<literal-bytes:"+hex(strings.spelling(n))+">";}
+        else normalized=escaped(spelling);
+        value=get(r.parent,depth+1)+"/"+normalized;return value;
+    }
+};
+inline std::string step(unsigned kind,std::uint64_t value){return std::to_string(kind)+"="+std::to_string(value)+",";}
+inline std::uint64_t fingerprint(std::string_view bytes){std::uint64_t h=14695981039346656037ull;for(unsigned char c:bytes){h^=c;h*=1099511628211ull;}return h;}
+class output {
+    std::map<char,std::uint64_t> counts;
+public:
+    template<class... T> void row(char tag,const T&... items){std::cout<<tag;((std::cout<<'\t'<<items),...);std::cout<<'\n';++counts[tag];}
+    void root(char kind,std::uint32_t ordinal,std::string_view path,std::string_view bytes){row('F',kind,ordinal,hex(path),bytes.size(),fingerprint(bytes));}
+    void finish(){std::cout<<"Z";for(auto [tag,count]:counts)std::cout<<'\t'<<tag<<'='<<count;std::cout<<'\n';std::cout.flush();if(!std::cout)throw std::runtime_error("audit output write failed");}
+};
+// Type-owned relative rules only. Direct member_binding and object_binding
+// values remain a separate D domain. Children encode by-value containment.
+struct rule {std::string target,referent,absolute;};
+struct child {std::uint32_t type;unsigned kind;std::uint64_t ordinal,repeat;};
+struct plan {std::vector<rule> rules;std::vector<child> children;};
+template<class Load> class expander {
+    Load load;
+    struct entry {plan program;unsigned state=0;}; // 1 visiting, 2 irrelevant, 3 relevant
+    std::map<std::uint32_t,entry> plans; // references remain stable across recursion
+    std::uint64_t visited=0;
+    bool relevant(std::uint32_t type,unsigned depth=0){
+        if(depth>=128)throw std::runtime_error("audit containment depth exceeded");
+        auto& e=plans[type];if(e.state==1)throw std::runtime_error("recursive by-value type in audit");if(e.state)return e.state==3;
+        e.state=1;e.program=load(type);bool result=!e.program.rules.empty();
+        for(const auto& c:e.program.children){if(!c.repeat)throw std::runtime_error("zero containment extent");if(relevant(c.type,depth+1))result=true;}
+        e.state=result?3:2;return result;
+    }
+    template<class Emit> void visit(std::uint32_t type,const std::string& prefix,const std::string& who,std::unordered_set<std::string>& claimed,Emit& emit,unsigned depth){
+        if(depth>=128)throw std::runtime_error("audit expansion depth exceeded");
+        const auto& p=plans.at(type).program;
+        for(const auto& r:p.rules){auto target=prefix+r.target;if(claimed.insert(target).second){emit(who,target,r.absolute.empty()?who:r.absolute,r.absolute.empty()?prefix+r.referent:r.referent);++visited;}}
+        for(const auto& c:p.children){if(plans.at(c.type).state!=3)continue;for(std::uint64_t i=0;i<c.repeat;++i){const auto next=c.kind?prefix+step(c.kind,c.ordinal+i):prefix;visit(c.type,next,who,claimed,emit,depth+1);}}
+    }
+public:
+    explicit expander(Load l):load(l){}
+    template<class Emit> void object(std::uint32_t type,const std::string& who,std::unordered_set<std::string>& claimed,Emit emit){if(relevant(type))visit(type,"",who,claimed,emit,0);}
+    std::uint64_t emitted()const{return visited;}
+};
+}
+
 namespace {
 using namespace cw::server;namespace fs=std::filesystem;
 constexpr operation_id op{101};
@@ -126,6 +192,590 @@ void cpu_phases(const fs::path& manifest){
                  <<" destroy_begin_utc_ns="<<destroy_utc<<" destroy_end_utc_ns="<<destroy_end_utc<<'\n'<<std::flush;
     }
     std::cout<<"CPU_HEADER_PHASES_PASS rounds=8\n";
+}
+
+// Test/oracle driver only. No new production Graph or dense binding expansion.
+void source15_diagnostics(const diagnostic_collection& d){
+    for(const auto& item:d.records())std::cout<<"E "<<item.id.value()<<" "<<item.detail<<" @ "<<item.location.offset<<'\n';
+}
+void source15_audit(const fs::path& manifest){
+    frontend f(manifest,8);std::unique_ptr<header_compilation> m;
+    const auto status=compile_project_semantics(f.c,f.p,f.f,op,f.d,m);
+    if(!succeeded(status)){require(!m,"failed Source published G");source15_diagnostics(f.d);if(f.d.empty())throw std::runtime_error("Source failed without diagnostic");return;}
+    require(bool(m),"unified model");rows r;
+    for(std::uint32_t i=1;i<=m->objects.object_count();++i){
+        const auto* o=m->objects.object(i);require(o!=nullptr,"object slot");if(o->state&semantic_objects::internal_static)continue;
+        const auto value=m->objects.construction(i);r.add("O ",who_name(*m,o->who)," ",shape(*m,o->type)," ",unsigned((o->state&semantic_objects::explicit_initial)!=0)," ",static_cast<unsigned>(value.kind)," ",value.bits()," ",value.operand);
+    }
+    for(const auto& c:m->contributions){
+        if(c.kind!=header_contribution_kind::object||std::find(f.c.sources().begin(),f.c.sources().end(),c.root)==f.c.sources().end())continue;
+        const auto* file=f.c.find(c.location.file);require(file!=nullptr,"Source contribution file");
+        r.add("P ",who_name(*m,c.who)," ",file->path.filename().string());
+        const auto content=f.c.snapshot(c.location.file);require(c.location.range.offset<=content.size()&&c.location.range.length<=content.size()-c.location.range.offset,"Source contribution range");
+        identity_record identity;require(m->identities.record(c.who,identity),"Source contribution WHO");
+        require(content.substr(c.location.range.offset,c.location.range.length)==m->strings.get(identity.name),"Source object name provenance");
+    }
+    require(m->objects.initializations().empty(),"15A must not expand type programs");r.write();
+}
+// Same complete Header projection through the new unified operation, on a
+// fixture with empty Source roots. No Source objects are expected here.
+void source15_unified_audit(const fs::path& manifest){
+    frontend f(manifest);std::unique_ptr<header_compilation> m;
+    require_stage(compile_project_semantics(f.c,f.p,f.f,op,f.d,m),f.d,"unified Header audit");
+    require(m&&f.d.empty(),"unified Header model");for(auto id:f.c.headers())std::cout<<"F "<<id.value()<<'\n';project(*m);audit_bindings(*m);
+}
+void source15_project(const fs::path& manifest){
+    frontend f(manifest,8);std::unique_ptr<header_compilation> m;project_semantic_profile p;
+    const auto status=compile_project_semantics(f.c,f.p,f.f,op,f.d,m,&p);
+    if(!succeeded(status)){require(!m,"failed project published G");source15_diagnostics(f.d);if(f.d.empty())throw std::runtime_error("Source failed without diagnostic");return;}
+    require(bool(m),"unified project");
+    std::cout<<std::fixed<<std::setprecision(4)<<"SOURCE15_PROJECT_PASS header_ms="<<p.header_ms<<" source_ms="<<p.source_ms<<" header_objects="<<p.header_objects<<" objects="<<m->objects.object_count()<<" header_types="<<p.header_types<<" types="<<m->types.size()<<" header_template_replays="<<p.header_template_replays<<" template_replays="<<m->template_replays<<" template_requests="<<m->template_requests<<" template_hits="<<m->template_hits<<" sparse_initializations="<<m->objects.initializations().size()<<'\n';
+}
+void source15_contract(const fs::path& manifest){
+    const auto dir=manifest.parent_path();
+    const auto compile_into=[&](std::unique_ptr<header_compilation>& m,bool ok){
+        frontend f(manifest,2);const auto result=compile_project_semantics(f.c,f.p,f.f,op,f.d,m);
+        if(ok)require_stage(result,f.d,"unified semantic compile");
+        else{require(!succeeded(result)&&!m,"single-current Source failure");require(f.d.records().size()==1&&f.d.records()[0].id.value()==2025,"Source diagnostic");}
+    };
+    std::unique_ptr<header_compilation> m;compile_into(m,true);
+    const auto find=[&](std::string_view n){return m->identities.find(m->identities.root(),m->strings.find(n),identity_kind::object);};
+    const auto* a=m->objects.object(m->objects.find_object(find("A")));const auto* b=m->objects.object(m->objects.find_object(find("B")));const auto* c=m->objects.object(m->objects.find_object(find("C")));
+    require(a&&b&&c&&a->who!=b->who&&a->type==b->type&&a->type!=c->type,"canonical template type / individual WHO");
+    require(m->template_replays==2&&m->template_hits>=2,"one specialization replay per exact type");
+    const auto* arr=m->objects.object(m->objects.find_object(find("Matrix")));require(arr!=nullptr,"array object");
+    const auto* outer=m->types.derived(arr->type);require(outer&&outer->extent==2,"outer extent");const auto* inner=m->types.derived(outer->child);require(inner&&inner->extent==3,"inner extent");
+    require(m->objects.initializations().empty(),"no instance expansion");
+    // Source failure must invalidate prior successful G; retry uses a fresh G.
+    put(dir/"B.page","int duplicate; int duplicate;\n");compile_into(m,false);
+    put(dir/"A.page","int Replacement = 7;\n");put(dir/"B.page","");compile_into(m,true);
+    require(find("Replacement")&&!find("A"),"retry removed old WHO");
+    put(dir/"B.page","Replacement.nope = 8;\n");compile_into(m,false);
+    // A new specialization from Source must use the Header definition root,
+    // including its internal-static namespace, not the Source request root.
+    put(dir/"A.h","static int Shared = 5; template<class T> struct StaticRef { int& input = Shared; T value; };\n");
+    put(dir/"A.page","StaticRef<int> X;\n");put(dir/"B.page","");compile_into(m,true);
+    const auto* x=m->objects.object(m->objects.find_object(find("X")));require(x!=nullptr,"Source static template object");
+    const auto who=identity_ref::from_raw(0x80000000u|x->type.payload());const auto value=m->types.construction(who,0);
+    require(value.kind==semantic_value_kind::object_binding,"template Header static binding");
+    const auto* shared=m->objects.object(m->objects.find_object(identity_ref::from_raw(value.operand)));
+    require(shared&&(shared->state&semantic_objects::internal_static)&&m->objects.construction(m->objects.find_object(shared->who)).bits()==5,"template static target identity");
+    bool definition_in_header=false,object_in_source=false;
+    for(const auto& co:m->contributions){
+        if(co.who==who&&co.kind==header_contribution_kind::definition)definition_in_header|=co.root==co.location.file;
+        if(co.who==x->who&&co.kind==header_contribution_kind::object)object_in_source|=co.root==co.location.file;
+    }
+    require(definition_in_header&&object_in_source,"template definition and source declaration provenance");
+    std::cout<<"SOURCE15_SINGLE_CURRENT_PASS failure=2 retry=1 canonical_template=1 no_instance_expansion=1\n";
+}
+
+// Cross-root nested Source replay, including exact internal-static binding.
+void source_context_contract(const fs::path& manifest){
+    frontend f(manifest,2);std::unique_ptr<header_compilation> m;
+    require_stage(compile_project_semantics(f.c,f.p,f.f,op,f.d,m),f.d,"nested Source context");
+    require(m&&f.d.empty(),"nested Source G");
+    const auto find_object=[&](std::string_view n){return m->objects.object(m->objects.find_object(m->identities.find(m->identities.root(),m->strings.find(n),identity_kind::object)));};
+    const auto* x=find_object("X");const auto* z=find_object("Z");const auto* y=find_object("Y");
+    require(x&&y&&z&&x->who!=z->who&&x->type==z->type,"nested object identity");
+    const auto who=[](semantic_type_ref t){return identity_ref::from_raw(0x80000000u|t.payload());};
+    const auto outer=who(x->type);const auto fields=m->types.members(outer);
+    require(fields.size()==2,"outer fields");const auto inner=who(fields[0].type);
+    const auto static_value=[&](identity_ref owner,std::uint32_t member){
+        const auto v=m->types.construction(owner,member);require(v.kind==semantic_value_kind::object_binding,"nested static binding");
+        const auto slot=m->objects.find_object(identity_ref::from_raw(v.operand));const auto* obj=m->objects.object(slot);
+        require(obj&&(obj->state&semantic_objects::internal_static),"nested static identity");return m->objects.construction(slot).bits();
+    };
+    require(static_value(inner,0)==5&&static_value(outer,1)==7&&static_value(who(y->type),0)==5,"definition root restored after nested replay");
+    require(m->template_replays==3&&m->objects.initializations().empty(),"exact replay count, no instance expansion");
+    bool inner_root=false,outer_root=false;
+    for(const auto& co:m->contributions){
+        if(co.kind!=header_contribution_kind::definition)continue;
+        const auto* file=f.c.find(co.root);require(file!=nullptr,"definition root");
+        if(co.who==inner)inner_root|=file->path.filename()=="A.h"&&co.root==co.location.file;
+        if(co.who==outer)outer_root|=file->path.filename()=="B.h"&&co.root==co.location.file;
+    }
+    require(inner_root&&outer_root,"nested definition provenance");
+    std::cout<<"SOURCE_CONTEXT_ISOLATION_PASS replay=3 static_roots=2 restore=1\n";
+}
+// Measure the actual unified API's Header interval even when the subsequent
+// Source grammar rejects the real project. No failed G may escape.
+void source_header_phase(const fs::path& manifest){
+    frontend f(manifest,8);std::unique_ptr<header_compilation> m;project_semantic_profile p;
+    const auto status=compile_project_semantics(f.c,f.p,f.f,op,f.d,m,&p);
+    const bool ok=succeeded(status);require(ok?bool(m):!m,"unified publication boundary");
+    require(p.header_ms>0&&p.header_types>0,"unified Header phase did not finish");
+    if(!ok)require(f.d.records().size()==1,"expected Source boundary diagnostic");
+    std::cout<<std::fixed<<std::setprecision(4)<<"UNIFIED_HEADER_PHASE_PASS header_ms="<<p.header_ms<<" header_types="<<p.header_types<<" header_objects="<<p.header_objects<<" header_template_replays="<<p.header_template_replays<<" source_completed="<<unsigned(ok)<<'\n';
+    if(!ok)source15_diagnostics(f.d);
+}
+
+// Normalize endpoint paths by kind and ordinal, not packed offsets or slots.
+std::string source15b_endpoint(const header_compilation& m,semantic_endpoint e){
+    std::string s=who_name(m,e.object)+":";
+    const auto append=[&](semantic_step x){s+=std::to_string(static_cast<unsigned>(x.kind));s+='=';s+=std::to_string(x.value);s+=',';};
+    if(e.member.is_member())append({e.member.payload(),semantic_step_kind::member,{}});
+    else{require(e.member.is_path(),"canonical endpoint tag");const auto* o=m.objects.object(m.objects.find_object(e.object));const auto* p=m.objects.path(e.member.payload());require(o&&p&&p->root==o->type,"canonical endpoint root");auto steps=m.objects.steps(e.member.payload());semantic_type_ref leaf;require(m.objects.resolve_path(o->type,steps,leaf)&&leaf==p->value,"canonical endpoint exact leaf");for(const auto& x:steps)append(x);}
+    return s;
+}
+void source15b_audit(const fs::path& manifest){
+    frontend f(manifest,8);std::unique_ptr<header_compilation> m;
+    const auto status=compile_project_semantics(f.c,f.p,f.f,op,f.d,m);
+    if(!succeeded(status)){require(!m&&f.d.records().size()==1,"failed Source publication/diagnostic");source15_diagnostics(f.d);return;}
+    require(m&&!f.d.has_errors(),"unified Source result");rows r;
+    for(std::uint32_t i=1;i<=m->objects.object_count();++i){const auto* o=m->objects.object(i);require(o!=nullptr,"object slot");if(o->state&semantic_objects::internal_static)continue;
+        const auto value=m->objects.construction(i);r.add("O ",who_name(*m,o->who)," ",shape(*m,o->type)," ",unsigned((o->state&semantic_objects::explicit_initial)!=0)," ",static_cast<unsigned>(value.kind)," ",value.bits()," ",value.operand);}
+    for(const auto& w:m->objects.initializations())r.add("I ",source15b_endpoint(*m,w.target)," ",static_cast<unsigned>(w.value.kind)," ",w.value.bits()," ",w.value.operand);
+    const auto links=m->objects.explicit_links();for(const auto& link:links)r.add("L ",source15b_endpoint(*m,link.target)," ",source15b_endpoint(*m,link.source));
+    std::vector<std::string> provenance;
+    const auto file_name=[&](file_id id){const auto* file=f.c.find(id);require(file!=nullptr,"Source provenance file");return file->path.filename().string();};
+    for(const auto& c:m->contributions)if(c.kind==header_contribution_kind::object&&std::find(f.c.sources().begin(),f.c.sources().end(),c.root)!=f.c.sources().end())provenance.push_back("P "+who_name(*m,c.who)+" "+file_name(c.location.file));
+    for(const auto& event:m->source_writes){
+        require(event.root==event.location.file,"fixture Source root/location");
+        const auto bytes=f.c.snapshot(event.location.file);require(event.location.range.offset<=bytes.size()&&event.location.range.length<=bytes.size()-event.location.range.offset,"Source write range");
+        if(event.link_slot){require(event.link_slot<=links.size()&&links[event.link_slot-1].target==event.target&&m->objects.link_at(event.target)==event.link_slot,"stable link slot");provenance.push_back("R "+source15b_endpoint(*m,event.target)+" "+file_name(event.location.file));}
+        else{require(m->objects.initialization_at(event.target)!=nullptr,"stable write target");provenance.push_back("P "+who_name(*m,event.target.object)+" "+file_name(event.location.file));}
+    }
+    std::sort(provenance.begin(),provenance.end());provenance.erase(std::unique(provenance.begin(),provenance.end()),provenance.end());for(const auto& line:provenance)r.add(line);
+    std::size_t n=0;for(const auto& d:f.d.records()){require(d.id.value()==2034,"expected Source warning");r.add("W ",++n," ",d.location.file.filename().string()," ",d.location.offset," ",d.location.length," ",d.detail);}
+    require(n==m->source_warnings.size(),"Source warning capture");r.write();
+}
+void source15b_structural(const fs::path& manifest){
+    frontend f(manifest,2);std::unique_ptr<header_compilation> m;require_stage(compile_project_semantics(f.c,f.p,f.f,op,f.d,m),f.d,"structural Source");
+    const auto who=[&](std::string_view n,identity_kind k){return m->identities.find(m->identities.root(),m->strings.find(n),k);};
+    const auto type=who("Block",identity_kind::type);require(m->types.construction(type,1).kind==semantic_value_kind::member_binding,"type-owned direct binding retained");
+    require(m->binding_program(type).size()==1,"type-owned nested binding retained");
+    require(m->objects.object_count()==3&&m->objects.explicit_links().size()==1&&m->objects.initializations().empty(),"only explicit overrides in G");
+    const auto& link=m->objects.explicit_links().front();require(link.target.object==who("B",identity_kind::object)&&link.source.object==who("A",identity_kind::object),"explicit override correct WHO");
+    require(m->objects.link_at(link.target)==1&&m->source_writes.size()==1,"one explicit stable slot");
+    require(!m->objects.link_at({who("C",identity_kind::object),link.target.member}),"no implicit instance expansion");
+    std::cout<<"SOURCE15B_STRUCTURAL_PASS objects=3 implicit_programs=2 explicit_links=1\n";
+}
+void source15b_project(const fs::path& manifest){
+    frontend f(manifest,8);std::unique_ptr<header_compilation> m;project_semantic_profile p;
+    const auto status=compile_project_semantics(f.c,f.p,f.f,op,f.d,m,&p);
+    if(!succeeded(status)){require(!m&&f.d.records().size()==1,"failed G / missing Source diagnostic");std::cout<<std::fixed<<std::setprecision(4)<<"SOURCE15B_BOUNDARY header_ms="<<p.header_ms<<" header_types="<<p.header_types<<'\n';source15_diagnostics(f.d);const auto& where=f.d.records().front().location;std::cout<<"LOCATION "<<where.file.string()<<":"<<where.line<<":"<<where.column<<" length="<<where.length<<'\n';return;}
+    require(m&&!f.d.has_errors(),"Source completed without G");std::cout<<std::fixed<<std::setprecision(4)<<"SOURCE15B_PROJECT_PASS header_ms="<<p.header_ms<<" source_ms="<<p.source_ms<<" objects="<<m->objects.object_count()<<" types="<<m->types.size()<<" explicit_links="<<m->objects.explicit_links().size()<<" initializations="<<m->objects.initializations().size()<<" statements="<<m->source_writes.size()<<" warnings="<<m->source_warnings.size()<<" canonical_paths="<<m->objects.canonical_path_count()<<'\n';
+}
+
+// This is appended to the test executable only. The 15B compiler is unchanged.
+void source15c_full(const fs::path& manifest){
+    frontend f(manifest,8);std::unique_ptr<header_compilation> m;project_semantic_profile p;
+    require_stage(compile_project_semantics(f.c,f.p,f.f,op,f.d,m,&p),f.d,"15C full semantic compilation");require(m&&!f.d.has_errors(),"15C no candidate");
+    const auto file_path=[&](std::uint32_t id){const auto* file=f.c.find(file_id{id});require(file!=nullptr,"audit file id");return audit15c::path_name(file->path);};
+    audit15c::names names(m->identities,m->strings,file_path);audit15c::output out;
+    const auto& types=m->types;const auto& objects=m->objects;
+    std::unordered_map<std::uint32_t,semantic_type_ref> type_refs;
+    auto remember=[&](semantic_type_ref t){require(bool(t),"invalid audit type");type_refs.emplace(t.value(),t);return t.value();};
+    const auto named=[](semantic_type_ref t){return t.kind()==semantic_type_kind::named?identity_ref::from_raw(0x80000000u|t.payload()):identity_ref{};};
+    auto value=[&](semantic_value v){return std::to_string(static_cast<unsigned>(v.kind))+"\t"+std::to_string(v.bits())+"\t"+(v.kind==semantic_value_kind::object_binding?names.get(identity_ref::from_raw(v.operand)):std::to_string(v.operand));};
+    auto path_text=[&](semantic_type_ref root,semantic_endpoint_ref e){
+        std::vector<semantic_step> steps;require(bool(e),"invalid endpoint");
+        if(e.is_member())steps.push_back({e.payload(),semantic_step_kind::member,{}});
+        else if(e.is_pair()){steps.push_back(e.pair_step(0));steps.push_back(e.pair_step(1));}
+        else{require(e.is_path(),"invalid endpoint kind");const auto* pth=objects.path(e.payload());require(pth&&pth->root==root,"endpoint root differs");steps=objects.steps(e.payload());semantic_type_ref leaf;require(objects.resolve_path(root,steps,leaf)&&leaf==pth->value,"endpoint leaf differs");}
+        if(!e.is_path()){semantic_type_ref leaf;require(objects.resolve_path(root,steps,leaf),"invalid inline endpoint path");}
+        std::string result;for(const auto& s:steps)result+=audit15c::step(static_cast<unsigned>(s.kind),s.value);return result;
+    };
+    const auto type_shape=[&](auto&& self,semantic_type_ref type,unsigned depth)->std::string{
+        require(depth<128,"audit type depth");if(type.kind()==semantic_type_kind::intrinsic)return "i"+std::to_string(type.payload());if(type.kind()==semantic_type_kind::named)return "n"+names.get(named(type));const auto* d=types.derived(type);require(d!=nullptr,"invalid audit derived type");return "d"+std::to_string(static_cast<unsigned>(d->kind))+":"+std::to_string(d->extent)+"("+self(self,d->child,depth+1)+")";
+    };
+    // Precompute only diagnostic names and local shapes; no instance expansion in G.
+    auto ep=[&](semantic_endpoint e){const auto* o=objects.object(objects.find_object(e.object));require(o!=nullptr&&!e.member.is_pair(),"invalid canonical object endpoint");return path_text(o->type,e.member);};
+    auto emit=[&](const std::string& target,const std::string& tp,const std::string& source,const std::string& sp){out.row('L',target,tp,source,sp);};
+    std::vector<std::unordered_set<std::string>> overrides(objects.object_count()+1);
+    for(const auto& link:objects.explicit_links()){
+        auto target=ep(link.target);const auto slot=objects.find_object(link.target.object);require(slot&&overrides[slot].insert(target).second,"duplicate explicit target");emit(names.get(link.target.object),target,names.get(link.source.object),ep(link.source));
+    }
+    const auto load=[&](std::uint32_t raw){
+        const auto t=type_refs.at(raw);audit15c::plan result;
+        if(const auto* d=types.derived(t)){
+            if(d->kind==semantic_derived_kind::bounded_array)result.children.push_back({remember(d->child),2,0,d->extent});
+            else if(d->kind==semantic_derived_kind::const_qualified||d->kind==semantic_derived_kind::volatile_qualified)result.children.push_back({remember(d->child),0,0,1});
+        }else if(const auto id=named(t);id){
+            for(const auto& r:m->binding_program(id)){
+                auto sr=t;std::string absolute;if(r.static_referent){const auto* o=objects.object(objects.find_object(r.static_referent));require(o!=nullptr,"missing static referent");sr=o->type;absolute=names.get(o->who);}
+                result.rules.push_back({path_text(t,r.target_path),path_text(sr,r.referent_path),std::move(absolute)});
+            }
+            std::uint64_t i=0;for(const auto& b:types.bases(id))result.children.push_back({remember(types.named(b.who)),3,i++,1});
+            i=0;for(const auto& field:types.members(id))result.children.push_back({remember(field.type),1,i++,1});
+        }return result;
+    };
+    audit15c::expander expand(load);std::size_t internal_writes=0;
+    for(std::uint32_t slot=1;slot<=objects.object_count();++slot){const auto* obj=objects.object(slot);require(obj!=nullptr,"object slot missing");const bool internal=(obj->state&semantic_objects::internal_static)!=0;
+        out.row('O',names.get(obj->who),type_shape(type_shape,obj->type,0),unsigned(internal),unsigned((obj->state&semantic_objects::explicit_initial)!=0),value(objects.construction(slot)));
+        // V4 applies Header relative programs only to objects created in Source roots.
+        if(!internal){auto claimed=std::move(overrides[slot]);expand.object(remember(obj->type),names.get(obj->who),claimed,emit);}
+    }
+    for(const auto& w:objects.initializations()){
+        const auto* obj=objects.object(objects.find_object(w.target.object));require(obj!=nullptr,"initialization object missing");
+        if(obj->state&semantic_objects::internal_static){++internal_writes;continue;} // backing byte packing is a separate Header qualification
+        out.row('I',names.get(w.target.object),ep(w.target),value(w.value));
+    }
+    // Ordinal endpoint comparison requires identical Type/member/base shapes.
+    for(std::uint32_t i=1;i<=m->identities.size();++i){
+        const auto id=m->identities.at_slot(i);if(id.kind()!=identity_kind::type)continue;const auto* type=types.find(id);if(!type)continue;
+        const auto& owner=names.get(id);out.row('T',owner,static_cast<unsigned>(type->kind),static_cast<unsigned>(type->record_kind),unsigned(type->defined),unsigned(type->polymorphic),static_cast<unsigned>(type->storage),unsigned(type->enum_flags),type->index_member);
+        std::uint32_t j=0;for(const auto& b:types.bases(id))out.row('B',owner,j++,names.get(b.who),static_cast<unsigned>(b.access),unsigned(b.flags));
+        j=0;for(const auto& field:types.members(id)){
+            const auto origin=std::uint32_t(field.origin[0])|(std::uint32_t(field.origin[1])<<8)|(std::uint32_t(field.origin[2])<<16);
+            out.row('M',owner,j,audit15c::escaped(m->strings.get(field.name)),type_shape(type_shape,field.type,0),static_cast<unsigned>(field.access),origin);
+            const auto v=types.construction(id,j);if(v.kind==semantic_value_kind::member_binding||v.kind==semantic_value_kind::object_binding)out.row('D',owner,j,value(v));++j;
+        }
+    }
+    const auto sources=f.c.sources();std::unordered_set<std::uint32_t> source_ids;for(auto id:sources)source_ids.insert(id.value());
+    auto source_file=[&](file_id id){return source_ids.contains(id.value());};
+    for(const auto& c:m->contributions)if(c.kind==header_contribution_kind::object&&source_file(c.root))out.row('P',names.get(c.who),audit15c::hex(file_path(c.location.file.value())));
+    for(const auto& e:m->source_writes){if(e.link_slot){const auto links=objects.explicit_links();require(e.link_slot<=links.size()&&links[e.link_slot-1].target==e.target,"source link provenance slot");out.row('R',names.get(e.target.object),ep(e.target),audit15c::hex(file_path(e.location.file.value())));}else out.row('P',names.get(e.target.object),audit15c::hex(file_path(e.location.file.value())));}
+    std::uint32_t n=0;for(const auto& d:f.d.records()){require(d.id.value()==2034,"unexpected Source warning");out.row('W',++n,audit15c::hex(audit15c::path_name(d.location.file)),d.location.offset,d.location.length,audit15c::escaped(d.detail));}
+    n=0;for(auto id:f.c.headers())out.root('H',++n,file_path(id.value()),f.c.snapshot(id));n=0;for(auto id:sources)out.root('S',++n,file_path(id.value()),f.c.snapshot(id));
+    std::cerr<<"V5_FULL_AUDIT_METRICS header_ms="<<p.header_ms<<" source_ms="<<p.source_ms<<" objects="<<objects.object_count()<<" explicit_links="<<objects.explicit_links().size()<<" expanded_relative_links="<<expand.emitted()<<" initializations="<<objects.initializations().size()<<" internal_writes_excluded="<<internal_writes<<'\n';out.finish();
+}
+
+// Diagnostic driver only; all expensive inspection is outside compile timing.
+template<class Log> std::size_t source17_capacity(const Log& x){
+    if constexpr(requires {x.capacity_bytes();})return x.capacity_bytes();
+    else return x.capacity()*sizeof(header_contribution);
+}
+void source16_phases(const fs::path& manifest,unsigned rounds){
+    frontend f(manifest,8);
+    // Prove the exact reused frontend snapshots, not a separate audit process.
+    const auto input_proof=[&](char kind,const auto& roots){
+        std::uint32_t ordinal=0;
+        for(const auto id:roots){const auto* file=f.c.find(id);require(file!=nullptr,"16 root file");
+            const auto bytes=f.c.snapshot(id);
+            std::cout<<"SOURCE16_INPUT\t"<<kind<<'\t'<<++ordinal<<'\t'<<audit15c::hex(audit15c::path_name(file->path))<<'\t'<<bytes.size()<<'\t'<<audit15c::fingerprint(bytes)<<'\n';
+        }
+    };
+    input_proof('H',f.c.headers());input_proof('S',f.c.sources());
+    using clock=std::chrono::steady_clock;
+    for(unsigned i=0;i<rounds;++i){
+        f.d.clear();std::unique_ptr<header_compilation> m;project_semantic_profile p;
+        const auto start=clock::now();
+        require_stage(compile_project_semantics(f.c,f.p,f.f,op,f.d,m,&p),f.d,"16 Source compilation");
+        const auto end=clock::now();require(m&&!f.d.has_errors(),"16 complete candidate required");
+        const auto& o=m->objects;
+        std::cout<<std::fixed<<std::setprecision(6)<<"SOURCE16_PHASE round="<<i<<" header_ms="<<p.header_ms<<" source_ms="<<p.source_ms
+            <<" compile_ms="<<std::chrono::duration<double,std::milli>(end-start).count()
+            <<" objects="<<o.object_count()<<" types="<<m->types.size()<<" explicit_links="<<o.explicit_links().size()
+            <<" initializations="<<o.initializations().size()<<" statements="<<m->source_writes.size()<<" warnings="<<m->source_warnings.size()
+            <<" canonical_paths="<<o.canonical_path_count()<<" contributions="<<m->contributions.size()
+            <<" object_storage_bytes="<<o.storage_bytes()<<" source_write_capacity_bytes="<<m->source_writes.capacity()*sizeof(source_write_event)
+            <<" contribution_capacity_bytes="<<source17_capacity(m->contributions)<<'\n';
+        if(i+1==rounds){
+            std::uint64_t direct_targets=0,path_targets=0,link_events=0,replaced=0,same_who=0,same_type=0,adjacent=0;
+            identity_ref prior_who{};semantic_type_ref prior_type{};
+            for(const auto& w:m->source_writes){
+                if(w.target.member.is_member())++direct_targets;else if(w.target.member.is_path())++path_targets;else throw std::runtime_error("16 invalid target");
+                link_events+=w.link_slot!=0;replaced+=w.replaced;
+                const auto* obj=o.object(o.find_object(w.target.object));require(obj!=nullptr,"16 target WHO");
+                if(prior_who){++adjacent;same_who+=prior_who==w.target.object;same_type+=prior_type==obj->type;}
+                prior_who=w.target.object;prior_type=obj->type;
+            }
+            std::uint64_t direct_sources=0,path_sources=0,empty_paths=0;
+            for(const auto& link:o.explicit_links()){
+                if(link.source.member.is_member())++direct_sources;
+                else if(link.source.member.is_path()){++path_sources;const auto* path=o.path(link.source.member.payload());require(path!=nullptr,"16 source path");empty_paths+=path->steps.count==0;}
+                else throw std::runtime_error("16 invalid source endpoint");
+            }
+            std::unordered_set<std::uint32_t> source_roots;
+            for(auto id:f.c.sources())source_roots.insert(id.value());
+            std::uint64_t source_contributions=0,source_dependencies=0,source_objects=0,adjacent_dependency_repeats=0;
+            std::optional<header_contribution> previous;
+            for(const auto& c:m->contributions){
+                if(!source_roots.contains(c.root.value())){previous.reset();continue;}
+                ++source_contributions;
+                if(c.kind==header_contribution_kind::object)++source_objects;
+                if(c.kind==header_contribution_kind::dependency){++source_dependencies;
+                    if(previous&&previous->kind==c.kind&&previous->who==c.who&&previous->root==c.root&&previous->location.file==c.location.file)++adjacent_dependency_repeats;
+                }
+                previous=c;
+            }
+            std::cout<<"SOURCE16_SHAPE direct_targets="<<direct_targets<<" path_targets="<<path_targets<<" link_events="<<link_events<<" replaced="<<replaced
+                <<" adjacent="<<adjacent<<" adjacent_same_who="<<same_who<<" adjacent_same_type="<<same_type
+                <<" direct_sources="<<direct_sources<<" path_sources="<<path_sources<<" whole_object_sources="<<empty_paths
+                <<" source_contributions="<<source_contributions<<" source_dependencies="<<source_dependencies
+                <<" source_object_contributions="<<source_objects<<" adjacent_dependency_repeats="<<adjacent_dependency_repeats<<'\n';
+        }
+        m.reset(); // Single Current Project, destruction excluded from samples.
+    }
+    std::cout<<"SOURCE16_PHASES_PASS rounds="<<rounds<<'\n';
+}
+
+// Exact ordered event stream; no normalization, deduplication or padding bytes.
+void source17_events(const fs::path& manifest){
+    frontend f(manifest,8);std::unique_ptr<header_compilation> m;
+    require_stage(compile_project_semantics(f.c,f.p,f.f,op,f.d,m),f.d,"17 events");
+    require(m&&!f.d.has_errors(),"17 complete G");
+    auto loc=[](header_location l){std::cout<<' '<<l.file.value()<<' '<<l.range.offset<<' '<<l.range.length;};
+    for(const auto& c:m->contributions){std::cout<<"C "<<c.who.value()<<' '<<c.root.value()<<' '<<unsigned(c.kind);loc(c.location);std::cout<<'\n';}
+    for(const auto& w:m->source_writes){std::cout<<"S "<<w.target.object.value()<<' '<<w.target.member.value()<<' '<<w.root.value()<<' '<<w.link_slot<<' '<<unsigned(w.replaced);loc(w.location);std::cout<<'\n';}
+    for(const auto& w:m->source_warnings){std::cout<<"W "<<unsigned(w.binding);loc(w.location);std::cout<<'\n';}
+    std::cout<<"SOURCE17_EVENTS_PASS "<<m->contributions.size()<<' '<<m->source_writes.size()<<' '<<m->source_warnings.size()<<'\n';
+}
+
+// Diagnostic-only canonical constructor values. The original construction
+// program is untouched. A byte-array op is expanded ONLY in the oracle.
+namespace audit20 {
+inline std::string byte_value(unsigned char b){
+    const auto bits=b>=128?static_cast<std::uint64_t>(static_cast<std::int64_t>(b)-256):static_cast<std::uint64_t>(b);
+    return std::to_string(b>=128?1:2)+"\t"+std::to_string(bits)+"\t0";
+}
+inline std::string element(std::string_view path,std::uint64_t i){return std::string(path)+"["+std::to_string(i)+"]";}
+// Last write wins for the same exact owner-local path; insertion order of
+// distinct, nonoverlapping scalar cells is not observable at this boundary.
+using values=std::map<std::string,std::string>;
+inline void write_bytes(values& dst,std::string_view path,std::span<const std::uint8_t> data){
+    for(std::size_t i=0;i<data.size();++i)dst.insert_or_assign(element(path,i),byte_value(data[i]));
+}
+inline void masked_bytes(values& dst,std::string_view path,std::string_view data,std::string_view mask,std::uint64_t extent){
+    if(!extent||data.size()>extent||mask.size()>(extent+7)/8)throw std::runtime_error("invalid V4 byte array descriptor");
+    if(!mask.empty()&&extent%8&&mask.size()==(extent+7)/8&&(static_cast<unsigned char>(mask.back())>> (extent%8)))throw std::runtime_error("V4 byte mask beyond extent");
+    for(std::uint64_t i=0;i<extent;++i){if(!mask.empty()&&(i/8>=mask.size()||!(static_cast<unsigned char>(mask[static_cast<std::size_t>(i/8)])&(1u<<(i%8)))))continue;
+        const auto byte=i<data.size()?static_cast<unsigned char>(data[static_cast<std::size_t>(i)]):static_cast<unsigned char>(0);
+        dst.insert_or_assign(element(path,i),byte_value(byte));}
+}
+}
+
+// This is appended to the test executable only. The 15B compiler is unchanged.
+void source20a_full(const fs::path& manifest){
+    frontend f(manifest,8);std::unique_ptr<header_compilation> m;project_semantic_profile p;
+    const auto status=compile_project_semantics(f.c,f.p,f.f,op,f.d,m,&p);
+    if(!succeeded(status)){
+        require(status==server_status::project_configuration_invalid&&!m&&f.d.records().size()==1&&f.d.has_errors(),"unexpected V5 failure/partial candidate");
+        const auto& error=f.d.records()[0];std::cout<<"REJECT\t"<<error.id.value()<<'\t'<<audit15c::hex(audit15c::path_name(error.location.file))<<'\t'<<error.location.offset<<'\t'<<error.location.length<<'\t'<<audit15c::escaped(error.detail)<<'\n';return;
+    }
+    require(m&&!f.d.has_errors(),"20A no candidate");
+    const auto file_path=[&](std::uint32_t id){const auto* file=f.c.find(file_id{id});require(file!=nullptr,"audit file id");return audit15c::path_name(file->path);};
+    audit15c::names names(m->identities,m->strings,file_path);audit15c::output out;
+    const auto& types=m->types;const auto& objects=m->objects;
+    std::unordered_map<std::uint32_t,semantic_type_ref> type_refs;
+    auto remember=[&](semantic_type_ref t){require(bool(t),"invalid audit type");type_refs.emplace(t.value(),t);return t.value();};
+    const auto named=[](semantic_type_ref t){return t.kind()==semantic_type_kind::named?identity_ref::from_raw(0x80000000u|t.payload()):identity_ref{};};
+    auto value=[&](semantic_value v){if(v.kind==semantic_value_kind::byte_array)return std::string("8\t")+audit15c::hex(v.low?m->strings.spelling(v.low):std::string_view{})+":"+audit15c::hex(v.high?m->strings.spelling(v.high):std::string_view{})+"\t"+std::to_string(v.operand);return std::to_string(static_cast<unsigned>(v.kind))+"\t"+std::to_string(v.bits())+"\t"+(v.kind==semantic_value_kind::object_binding?names.get(identity_ref::from_raw(v.operand)):std::to_string(v.operand));};
+    auto path_text=[&](semantic_type_ref root,semantic_endpoint_ref e){
+        std::vector<semantic_step> steps;require(bool(e),"invalid endpoint");
+        if(e.is_member())steps.push_back({e.payload(),semantic_step_kind::member,{}});
+        else if(e.is_pair()){steps.push_back(e.pair_step(0));steps.push_back(e.pair_step(1));}
+        else{require(e.is_path(),"invalid endpoint kind");const auto* pth=objects.path(e.payload());require(pth&&pth->root==root,"endpoint root differs");steps=objects.steps(e.payload());semantic_type_ref leaf;require(objects.resolve_path(root,steps,leaf)&&leaf==pth->value,"endpoint leaf differs");}
+        if(!e.is_path()){semantic_type_ref leaf;require(objects.resolve_path(root,steps,leaf),"invalid inline endpoint path");}
+        std::string result;for(const auto& s:steps)result+=audit15c::step(static_cast<unsigned>(s.kind),s.value);return result;
+    };
+    const auto type_shape=[&](auto&& self,semantic_type_ref type,unsigned depth)->std::string{
+        require(depth<128,"audit type depth");if(type.kind()==semantic_type_kind::intrinsic)return "i"+std::to_string(type.payload());if(type.kind()==semantic_type_kind::named)return "n"+names.get(named(type));const auto* d=types.derived(type);require(d!=nullptr,"invalid audit derived type");return "d"+std::to_string(static_cast<unsigned>(d->kind))+":"+std::to_string(d->extent)+"("+self(self,d->child,depth+1)+")";
+    };
+    // Precompute only diagnostic names and local shapes; no instance expansion in G.
+    auto ep=[&](semantic_endpoint e){const auto* o=objects.object(objects.find_object(e.object));require(o!=nullptr&&!e.member.is_pair(),"invalid canonical object endpoint");return path_text(o->type,e.member);};
+    auto emit=[&](const std::string& target,const std::string& tp,const std::string& source,const std::string& sp){out.row('L',target,tp,source,sp);};
+    std::vector<std::unordered_set<std::string>> overrides(objects.object_count()+1);
+    for(const auto& link:objects.explicit_links()){
+        auto target=ep(link.target);const auto slot=objects.find_object(link.target.object);require(slot&&overrides[slot].insert(target).second,"duplicate explicit target");emit(names.get(link.target.object),target,names.get(link.source.object),ep(link.source));
+    }
+    const auto load=[&](std::uint32_t raw){
+        const auto t=type_refs.at(raw);audit15c::plan result;
+        if(const auto* d=types.derived(t)){
+            if(d->kind==semantic_derived_kind::bounded_array)result.children.push_back({remember(d->child),2,0,d->extent});
+            else if(d->kind==semantic_derived_kind::const_qualified||d->kind==semantic_derived_kind::volatile_qualified)result.children.push_back({remember(d->child),0,0,1});
+        }else if(const auto id=named(t);id){
+            for(const auto& r:m->binding_program(id)){
+                auto sr=t;std::string absolute;if(r.static_referent){const auto* o=objects.object(objects.find_object(r.static_referent));require(o!=nullptr,"missing static referent");sr=o->type;absolute=names.get(o->who);}
+                result.rules.push_back({path_text(t,r.target_path),path_text(sr,r.referent_path),std::move(absolute)});
+            }
+            std::uint64_t i=0;for(const auto& b:types.bases(id))result.children.push_back({remember(types.named(b.who)),3,i++,1});
+            i=0;for(const auto& field:types.members(id))result.children.push_back({remember(field.type),1,i++,1});
+        }return result;
+    };
+    audit15c::expander expand(load);std::size_t internal_writes=0;
+    for(std::uint32_t slot=1;slot<=objects.object_count();++slot){const auto* obj=objects.object(slot);require(obj!=nullptr,"object slot missing");const bool internal=(obj->state&semantic_objects::internal_static)!=0;
+        out.row('O',names.get(obj->who),type_shape(type_shape,obj->type,0),unsigned(internal),unsigned((obj->state&semantic_objects::explicit_initial)!=0),value(objects.construction(slot)));
+        // V4 applies Header relative programs only to objects created in Source roots.
+        if(!internal){auto claimed=std::move(overrides[slot]);expand.object(remember(obj->type),names.get(obj->who),claimed,emit);}
+    }
+    for(const auto& w:objects.initializations()){
+        const auto* obj=objects.object(objects.find_object(w.target.object));require(obj!=nullptr,"initialization object missing");
+        if(obj->state&semantic_objects::internal_static){++internal_writes;out.row('K',names.get(w.target.object),ep(w.target),value(w.value));continue;}
+        out.row('I',names.get(w.target.object),ep(w.target),value(w.value));
+    }
+    // Ordinal endpoint comparison requires identical Type/member/base shapes.
+    for(std::uint32_t i=1;i<=m->identities.size();++i){
+        const auto id=m->identities.at_slot(i);if(id.kind()!=identity_kind::type)continue;const auto* type=types.find(id);if(!type)continue;
+        const auto& owner=names.get(id);out.row('T',owner,static_cast<unsigned>(type->kind),static_cast<unsigned>(type->record_kind),unsigned(type->defined),unsigned(type->polymorphic),static_cast<unsigned>(type->storage),unsigned(type->enum_flags),type->index_member);
+        std::uint32_t j=0;for(const auto& b:types.bases(id))out.row('B',owner,j++,names.get(b.who),static_cast<unsigned>(b.access),unsigned(b.flags));
+        j=0;for(const auto& field:types.members(id)){
+            const auto origin=std::uint32_t(field.origin[0])|(std::uint32_t(field.origin[1])<<8)|(std::uint32_t(field.origin[2])<<16);
+            out.row('M',owner,j,audit15c::escaped(m->strings.get(field.name)),type_shape(type_shape,field.type,0),static_cast<unsigned>(field.access),origin);
+            const auto v=types.construction(id,j);if(v.kind==semantic_value_kind::member_binding||v.kind==semantic_value_kind::object_binding)out.row('D',owner,j,value(v));++j;
+        }
+    }
+    // Type-local default for EVERY member (including zero, enums, aliases
+    // and reference bindings). Do not infer defaults from object instances.
+    for(std::uint32_t i=1;i<=m->identities.size();++i){
+        const auto id=m->identities.at_slot(i);if(id.kind()!=identity_kind::type||!types.find(id))continue;
+        std::uint32_t j=0;for(const auto& field:types.members(id)){
+            (void)field;const auto v=types.construction(id,j);
+            require(v.kind!=semantic_value_kind::byte_array&&v.kind!=semantic_value_kind::byte_patch,"unexpected packed direct V5 member default");
+            out.row('V',names.get(id),j++,value(v));
+        }
+    }
+    std::uint64_t constructor_records=0,expanded_cells=0;
+    for(const auto& item:m->path_programs){
+        const auto id=identity_ref::from_raw(item.first);audit20::values cells;
+        for(const auto& instruction:item.second){
+            ++constructor_records;
+            const auto* descriptor=objects.path(instruction.path);semantic_type_ref leaf;
+            require(descriptor&&descriptor->root==types.named(id)&&objects.resolve_path(descriptor->root,objects.steps(instruction.path),leaf)&&descriptor->value==leaf,"20A constructor path invalid");
+            const auto path=audit15c::escaped(constructor_path(*m,id,instruction.path));
+            require(!path.empty(),"20A empty constructor path");
+            if(instruction.value.kind==semantic_value_kind::byte_array){
+                const auto bytes=m->copy_bytes(instruction);const auto* array=types.derived(leaf);
+                require(!bytes.empty()&&bytes.size()==instruction.value.operand&&array&&array->kind==semantic_derived_kind::bounded_array&&array->child==types.intrinsic(semantic_intrinsic::char_type)&&bytes.size()<=array->extent,"20A invalid byte program");
+                audit20::write_bytes(cells,path,bytes);
+            }else{
+                require(instruction.value.kind!=semantic_value_kind::byte_patch,"unexpected V5 constructor patch encoding");
+                cells.insert_or_assign(path,value(instruction.value));
+            }
+        }
+        for(const auto& [path,v]:cells){out.row('C',names.get(id),path,v);++expanded_cells;}
+    }
+    std::cerr<<"V5_CONSTRUCTION20_METRICS program_records="<<constructor_records<<" constructor_cells="<<expanded_cells<<" internal_writes="<<internal_writes<<'\n';
+
+    const auto sources=f.c.sources();std::unordered_set<std::uint32_t> source_ids;for(auto id:sources)source_ids.insert(id.value());
+    auto source_file=[&](file_id id){return source_ids.contains(id.value());};
+    for(const auto& c:m->contributions)if(c.kind==header_contribution_kind::object&&source_file(c.root))out.row('P',names.get(c.who),audit15c::hex(file_path(c.location.file.value())));
+    for(const auto& e:m->source_writes){if(e.link_slot){const auto links=objects.explicit_links();require(e.link_slot<=links.size()&&links[e.link_slot-1].target==e.target,"source link provenance slot");out.row('R',names.get(e.target.object),ep(e.target),audit15c::hex(file_path(e.location.file.value())));}else out.row('P',names.get(e.target.object),audit15c::hex(file_path(e.location.file.value())));}
+    std::uint32_t n=0;for(const auto& d:f.d.records()){require(d.id.value()==2034,"unexpected Source warning");out.row('W',++n,audit15c::hex(audit15c::path_name(d.location.file)),d.location.offset,d.location.length,audit15c::escaped(d.detail));}
+    n=0;for(auto id:f.c.headers())out.root('H',++n,file_path(id.value()),f.c.snapshot(id));n=0;for(auto id:sources)out.root('S',++n,file_path(id.value()),f.c.snapshot(id));
+    std::cerr<<"V5_FULL_AUDIT_METRICS header_ms="<<p.header_ms<<" source_ms="<<p.source_ms<<" objects="<<objects.object_count()<<" explicit_links="<<objects.explicit_links().size()<<" expanded_relative_links="<<expand.emitted()<<" initializations="<<objects.initializations().size()<<" internal_writes_excluded="<<internal_writes<<'\n';out.finish();
+}
+
+// Diagnostic fixture: compile with the same output owner across success,
+// failure, and retry. No previous Project survives a rejected candidate.
+void source20a2_lifecycle(const fs::path& manifest){
+    const auto dir=manifest.parent_path();std::unique_ptr<header_compilation> m;
+    auto compile=[&](bool success){frontend f(manifest,2);const auto result=compile_project_semantics(f.c,f.p,f.f,op,f.d,m);
+        if(success){require_stage(result,f.d,"20A2 lifecycle success");require(m&&!f.d.has_errors(),"20A2 candidate expected");}
+        else require(!succeeded(result)&&!m&&f.d.has_errors()&&f.d.records().size()==1&&f.d.records()[0].id.value()==2025,"20A2 failed candidate must be destroyed");};
+    put(dir/"A.page","extern char Text[16]; Text[9]=65; Text[2]=0;\n");put(dir/"B.page","char Text[16]; Text[9]=66;\n");compile(true);
+    require(m->objects.pending_extern_count()==0&&m->objects.object_count()==1&&m->objects.initializations().size()==1&&m->source_writes.size()==3&&m->source_warnings.size()==1,"20A2 initial result");
+    const auto v=m->objects.initializations()[0].value;
+    require(v.kind==semantic_value_kind::byte_array&&v.operand==16&&m->strings.spelling(v.low)==std::string(9,'\0')+"B"&&m->strings.spelling(v.high)==std::string("\x04\x02",2),"20A2 expected partial bytes/mask");
+    put(dir/"B.page","char Text[16]; Text=\"1234567890123456\";\n");compile(false);
+    put(dir/"A.page","char Replacement[4]; Replacement=\"x\";\n");put(dir/"B.page","");compile(true);
+    require(m->objects.object_count()==1&&m->objects.initializations().size()==1&&!m->identities.find(m->identities.root(),m->strings.find("Text"),identity_kind::object),"20A2 retry must not retain old WHO");
+    const auto full=m->objects.initializations()[0].value;require(full.kind==semantic_value_kind::byte_array&&full.operand==4&&full.high==0&&m->strings.spelling(full.low)=="x","20A2 full write encoding");
+    put(dir/"B.page","extern int Missing;\n");compile(false);
+    put(dir/"A.page","int Final=7;\n");put(dir/"B.page","");compile(true);
+    require(m->objects.object_count()==1&&m->objects.initializations().empty()&&m->objects.pending_extern_count()==0,"20A2 fresh final retry");
+    std::cout<<"SOURCE20A2_SINGLE_CURRENT_PASS failures=2 retries=2 stable_array=1\n";
+}
+
+// Diagnostic only. Each pointer slot is explicitly enumerated from the ABI layout.
+// No mask for non-pointer bytes. Native addresses normalize to region WHO + offset.
+namespace physical_audit20b2 {
+using U=std::uint64_t;
+struct region {std::string name,shape;U offset,size,alignment;std::vector<U> pointers;};
+inline void need(bool ok,const char* why){if(!ok)throw std::runtime_error(why);}
+inline void emit(std::span<const std::byte> image,std::vector<region> regions){
+    std::sort(regions.begin(),regions.end(),[](const auto& a,const auto& b){return a.offset<b.offset;});
+    U end=0;std::unordered_set<std::string> names;
+    for(auto& r:regions){need(r.size&&r.offset>=end&&r.offset<=image.size()&&r.size<=image.size()-r.offset&&names.insert(r.name).second,"physical region overlap or duplicate");end=r.offset+r.size;std::sort(r.pointers.begin(),r.pointers.end());}
+    const auto base=reinterpret_cast<std::uintptr_t>(image.data());
+    auto target=[&](U p){if(!p)return std::string("null");need(p>=base&&p-base<image.size(),"non-native or unresolved pointer");const U off=p-base;auto it=std::upper_bound(regions.begin(),regions.end(),off,[](U x,const region& r){return x<r.offset;});need(it!=regions.begin(),"pointer outside logical regions");--it;need(off-it->offset<it->size,"pointer into padding between logical regions");return it->name+"+"+std::to_string(off-it->offset);};
+    audit15c::output out;
+    for(const auto& r:regions){out.row('A',r.name,r.shape,r.size,r.alignment);U cursor=0;for(U p:r.pointers){need(p>=cursor&&p<=r.size&&8<=r.size-p,"invalid/overlapping pointer slot");if(p>cursor)out.row('B',r.name,cursor,audit15c::hex(std::string_view(reinterpret_cast<const char*>(image.data()+r.offset+cursor),static_cast<std::size_t>(p-cursor))));U ptr=0;std::memcpy(&ptr,image.data()+r.offset+p,8);out.row('P',r.name,p,target(ptr));cursor=p+8;}if(cursor<r.size)out.row('B',r.name,cursor,audit15c::hex(std::string_view(reinterpret_cast<const char*>(image.data()+r.offset+cursor),static_cast<std::size_t>(r.size-cursor))));}
+    out.finish();
+}
+}
+
+// Adapter executed only by the contract executable, never by the server.
+void physical20b_fixture(const fs::path& manifest){
+    using namespace physical20b;
+    frontend f(manifest,8);std::unique_ptr<header_compilation> m;project_semantic_profile profile;
+    require_stage(compile_project_semantics(f.c,f.p,f.f,op,f.d,m,&profile),f.d,"20B fixture semantic compilation");require(m!=nullptr&&!f.d.has_errors(),"20B candidate");
+    const auto start=std::chrono::steady_clock::now();compiler c(*m);const auto p=c.compile();const auto compiled=std::chrono::steady_clock::now();
+    std::vector<std::byte> image(static_cast<std::size_t>(p.bytes));p.execute(image);const auto executed=std::chrono::steady_clock::now();
+    const auto get_who=[&](std::string_view name,identity_kind k){const auto id=m->identities.find(m->identities.root(),m->strings.find(name),k);require(bool(id),"20B fixture WHO");return id;};
+    layout_compiler lc(m->types);const auto block=m->types.named(get_who("Block",identity_kind::type));const auto leaf=m->types.named(get_who("Leaf",identity_kind::type));const auto base=m->types.named(get_who("Base",identity_kind::type));
+    struct NativeBase {int base=7;};struct NativeLeaf {int value=3;char text[8]="abc";};
+    struct NativeBlock:NativeBase{NativeLeaf item;NativeLeaf a[2];int out=11;int& local=out;int& nested;int* ptr=nullptr;int& shared;const char* label="hello";NativeBlock(int& s,int* n=nullptr):nested(n?*n:item.value),shared(s){a[1].value=13;item.text[1]=90;}};
+    // Native pointer mirror only locates reference slots. Independently verify
+    // the reference representation in the actual reference-containing class.
+    struct NativeShape:NativeBase{NativeLeaf item;NativeLeaf a[2];int out;int* local;int* nested;int* ptr;int* shared;const char* label;};
+    NativeShape shape{};int shared=5;NativeBlock nb(shared);NativeBlock na(shared,&nb.item.value);na.ptr=&nb.out;nb.out=77;na.item.text[3]=88;std::memset(na.a[0].text,0,8);std::memcpy(na.a[0].text,"xy",2);
+    const auto off=[](const auto& obj,const auto& member){return U(reinterpret_cast<std::uintptr_t>(&member)-reinterpret_cast<std::uintptr_t>(&obj));};
+    const auto& bl=lc.get(block);const auto& ll=lc.get(leaf);const auto& ba=lc.get(base);
+    require(bl.size==sizeof(NativeBlock)&&bl.alignment==alignof(NativeBlock)&&sizeof(NativeShape)==sizeof(NativeBlock)&&alignof(NativeShape)==alignof(NativeBlock),"native block size/alignment");
+    require(ll.size==sizeof(NativeLeaf)&&ll.alignment==alignof(NativeLeaf)&&ba.size==sizeof(NativeBase)&&ba.alignment==alignof(NativeBase),"native child layout");
+    require(bl.bases==std::vector<U>{off(shape,static_cast<NativeBase&>(shape))},"native base offset");
+    require(bl.members==std::vector<U>{off(shape,shape.item),off(shape,shape.a),off(shape,shape.out),off(shape,shape.local),off(shape,shape.nested),off(shape,shape.ptr),off(shape,shape.shared),off(shape,shape.label)},"native field offsets");
+    require(ll.members==std::vector<U>{off(nb.item,nb.item.value),off(nb.item,nb.item.text)}&&ba.members==std::vector<U>{off(nb,nb.base)-off(nb,static_cast<NativeBase&>(nb))},"native scalar offsets");
+    const auto native_slot=[](const NativeBlock& n,U o){std::uintptr_t a=0;std::memcpy(&a,reinterpret_cast<const std::byte*>(&n)+o,8);return a;};
+    for(const auto* n:{&na,&nb}){require(native_slot(*n,bl.members[3])==reinterpret_cast<std::uintptr_t>(&n->local)&&native_slot(*n,bl.members[4])==reinterpret_cast<std::uintptr_t>(&n->nested)&&native_slot(*n,bl.members[6])==reinterpret_cast<std::uintptr_t>(&n->shared),"native reference slot encoding");}
+    const auto obj_offset=[&](std::string_view name){const auto slot=m->objects.find_object(get_who(name,identity_kind::object));require(slot&&slot<=p.objects.size(),"fixture placement");return p.objects[slot-1].offset;};
+    const auto a=obj_offset("A"),b=obj_offset("B");U shared_offset=0;bool found_shared=false;
+    for(std::uint32_t i=1;i<=m->objects.object_count();++i){const auto* o=m->objects.object(i);if(o->type==m->types.intrinsic(I::signed_int)&&(o->state&semantic_objects::internal_static)){require(!found_shared,"ambiguous Shared fixture");found_shared=true;shared_offset=p.objects[i-1].offset;}}
+    require(found_shared,"missing Shared fixture");const auto addr=[&](U o){require(o<image.size(),"address out of range");return reinterpret_cast<std::uintptr_t>(image.data()+o);};
+    const auto read_ptr=[&](U o){require(o<=image.size()&&8<=image.size()-o,"pointer read range");std::uintptr_t x=0;std::memcpy(&x,image.data()+o,8);return x;};
+    const auto same=[&](U o,const void* data,std::size_t n){require(o<=image.size()&&n<=image.size()-o&&std::memcmp(image.data()+o,data,n)==0,"native value mismatch");};
+    same(shared_offset,&shared,sizeof(shared));std::uint64_t blocks=0;
+    for(std::uint32_t i=1;i<=m->objects.object_count();++i){const auto* o=m->objects.object(i);if(o->type!=block)continue;const U q=p.objects[i-1].offset;NativeBlock normal(shared);const NativeBlock& n=q==a?na:q==b?nb:normal;++blocks;
+        same(q+bl.bases[0]+ba.members[0],&n.base,sizeof(int));same(q+bl.members[0]+ll.members[0],&n.item.value,sizeof(int));same(q+bl.members[0]+ll.members[1],n.item.text,8);
+        for(U j=0;j<2;++j){same(q+bl.members[1]+j*ll.size+ll.members[0],&n.a[j].value,sizeof(int));same(q+bl.members[1]+j*ll.size+ll.members[1],n.a[j].text,8);}
+        same(q+bl.members[2],&n.out,sizeof(int));require(read_ptr(q+bl.members[3])==addr(q+bl.members[2]),"local reference");require(read_ptr(q+bl.members[4])==addr((q==a?b:q)+bl.members[0]+ll.members[0]),"relative or explicit reference");require(read_ptr(q+bl.members[5])==(q==a?addr(b+bl.members[2]):0),"explicit pointer");require(read_ptr(q+bl.members[6])==addr(shared_offset),"static reference");const auto label=read_ptr(q+bl.members[7]);const auto image_base=reinterpret_cast<std::uintptr_t>(image.data());require(label>=image_base&&label-image_base<=image.size()&&6<=image.size()-(label-image_base),"literal pointer range");same(label-image_base,"hello",6);
+    }
+    // Reinitialize after mutation: same plan, same buffer, exact initial state.
+    const auto before=image;std::fill(image.begin(),image.end(),std::byte{0xA5});p.execute(image);require(image==before,"fresh execute differs after mutation");
+    require(blocks>=2&&p.links.size()==2,"fixture coverage");std::cout<<"PHYSICAL20B_FIXTURE_PASS blocks="<<blocks<<" recipes="<<p.recipes.size()<<" recipe_ops="<<p.recipe_operations()<<" graph_descriptors="<<p.graph.size()<<" canonical_roots="<<p.canonical_roots.size()<<" explicit_links="<<p.links.size()<<" patches="<<p.patches.size()<<" bytes="<<p.bytes<<" compile_ms="<<std::chrono::duration<double,std::milli>(compiled-start).count()<<" execute_ms="<<std::chrono::duration<double,std::milli>(executed-compiled).count()<<'\n';
+}
+void physical20b_census(const fs::path& manifest){
+    frontend f(manifest,8);std::unique_ptr<header_compilation> m;project_semantic_profile p;require_stage(compile_project_semantics(f.c,f.p,f.f,op,f.d,m,&p),f.d,"20B census semantic compile");require(m!=nullptr&&!f.d.has_errors(),"20B census candidate");
+    using namespace physical20b;layout_compiler lc(m->types);std::map<std::string,std::uint64_t> rejected;U size=0,objects=0,types=0,failed_types=0;const auto start=std::chrono::steady_clock::now();
+    for(std::uint32_t i=1;i<=m->identities.size();++i){const auto id=m->identities.at_slot(i);if(id.kind()!=identity_kind::type)continue;const auto* t=m->types.find(id);if(!t||!t->defined)continue;try{(void)lc.get(m->types.named(id));++types;}catch(const unsupported& e){++failed_types;++rejected[std::string("type: ")+e.what()];}}
+    for(std::uint32_t i=1;i<=m->objects.object_count();++i){const auto* o=m->objects.object(i);require(o!=nullptr,"census object missing");try{const auto& l=lc.get(o->type);size=add(align(size,l.alignment),l.size);++objects;}catch(const unsupported& e){++rejected[std::string("object: ")+e.what()];}}
+    const auto end=std::chrono::steady_clock::now();
+    const auto root_line=[&](char kind,std::uint32_t ordinal,file_id id){const auto* file=f.c.find(id);require(file!=nullptr,"census root file");const auto data=f.c.snapshot(id);std::cout<<"F\t"<<kind<<'\t'<<ordinal<<'\t'<<audit15c::hex(audit15c::path_name(file->path))<<'\t'<<data.size()<<'\t'<<audit15c::fingerprint(data)<<'\n';};
+    std::uint32_t ordinal=0;for(auto id:f.c.headers())root_line('H',++ordinal,id);ordinal=0;for(auto id:f.c.sources())root_line('S',++ordinal,id);
+    for(const auto& [why,n]:rejected)std::cout<<"UNSUPPORTED "<<n<<' '<<why<<'\n';
+    std::cout<<"PHYSICAL20B_LAYOUT_CENSUS types="<<types<<" failed_types="<<failed_types<<" objects="<<objects<<" failed_objects="<<m->objects.object_count()-objects<<" layout_slots="<<lc.count()<<" object_bytes="<<size<<" explicit_links="<<m->objects.explicit_links().size()<<" layout_ms="<<std::chrono::duration<double,std::milli>(end-start).count()<<'\n';
+}
+void physical20b_reject(const fs::path& manifest){frontend f(manifest,8);std::unique_ptr<header_compilation> m;require_stage(compile_project_semantics(f.c,f.p,f.f,op,f.d,m),f.d,"20B negative semantic compile");require(m!=nullptr,"20B negative candidate");try{physical20b::compiler c(*m);auto p=c.compile();std::vector<std::byte> image(static_cast<std::size_t>(p.bytes));p.execute(image);}catch(const physical20b::unsupported& e){std::cout<<"PHYSICAL20B_REJECT "<<e.what()<<'\n';return;}throw std::runtime_error("unsupported physical candidate accepted");}
+
+void physical20b2_oracle(const fs::path& manifest,bool layout_only=false){
+    using namespace physical20b;using physical_audit20b2::region;
+    frontend f(manifest,8);std::unique_ptr<header_compilation> m;require_stage(compile_project_semantics(f.c,f.p,f.f,op,f.d,m),f.d,"20B2 semantic compile");require(m!=nullptr,"20B2 missing G");
+    const auto file=[&](std::uint32_t n){const auto* f1=f.c.find(file_id{n});require(f1!=nullptr,"physical file");return audit15c::path_name(f1->path);};audit15c::names names(m->identities,m->strings,file);layout_compiler lc(m->types);
+    const auto shape=[&](auto&& self,T type,unsigned depth)->std::string{require(depth<128,"V5 type depth");if(type.kind()==semantic_type_kind::intrinsic)return "i"+std::to_string(type.payload());if(type.kind()==semantic_type_kind::named)return "n"+names.get(named(type));auto* d=m->types.derived(type);require(d!=nullptr,"V5 derived type");return "d"+std::to_string(static_cast<unsigned>(d->kind))+":"+std::to_string(d->extent)+"("+self(self,d->child,depth+1)+")";};
+    if(layout_only){
+        audit15c::output out;std::unordered_set<std::uint32_t> seen;std::map<std::string,U> counts;
+        auto visit=[&](auto&& self,T type,unsigned depth)->void{require(depth<128,"V5 layout audit depth");if(!seen.insert(type.value()).second)return;const auto& l=lc.get(type);const auto key=shape(shape,type,0);out.row('L',key,l.size,l.alignment);if(auto* d=m->types.derived(type)){if(d->kind!=D::pointer)self(self,d->child,depth+1);return;}if(auto id=named(type);id){auto* r=m->types.find(id);require(r!=nullptr,"V5 layout audit type");if(r->kind!=semantic_named_kind::record)return;std::size_t i=0;for(auto b:m->types.bases(id)){out.row('B',key,i,l.bases[i]);++i;self(self,m->types.named(b.who),depth+1);}i=0;for(auto field:m->types.members(id)){out.row('M',key,i,l.members[i]);++i;self(self,field.type,depth+1);}}};
+        for(std::uint32_t i=1;i<=m->objects.object_count();++i){auto* o=m->objects.object(i);require(o!=nullptr,"V5 layout object");++counts[shape(shape,o->type,0)];visit(visit,o->type,0);}for(const auto& [key,count]:counts)out.row('O',key,count);
+        std::uint32_t n=0;for(auto id:f.c.headers())out.root('H',++n,file(id.value()),f.c.snapshot(id));n=0;for(auto id:f.c.sources())out.root('S',++n,file(id.value()),f.c.snapshot(id));out.finish();return;
+    }
+    std::uint32_t root_n=0;for(auto id:f.c.headers()){auto data=f.c.snapshot(id);std::cerr<<"F\tH\t"<<++root_n<<'\t'<<audit15c::hex(file(id.value()))<<'\t'<<data.size()<<'\t'<<audit15c::fingerprint(data)<<'\n';}root_n=0;for(auto id:f.c.sources()){auto data=f.c.snapshot(id);std::cerr<<"F\tS\t"<<++root_n<<'\t'<<audit15c::hex(file(id.value()))<<'\t'<<data.size()<<'\t'<<audit15c::fingerprint(data)<<'\n';}
+    const auto started=std::chrono::steady_clock::now();compiler c(*m);const auto p=c.compile();const auto compiled=std::chrono::steady_clock::now();check(p.bytes<=2ull*1024*1024*1024,"research image exceeds 2 GiB cap");std::vector<std::byte> image(static_cast<std::size_t>(p.bytes));execution_metrics metrics;p.execute(image,&metrics);const auto executed=std::chrono::steady_clock::now();const auto static_graph_roots=std::count_if(p.objects.begin(),p.objects.end(),[&](const placement& o){return !o.graph_enabled&&(p.recipes.at(o.recipe).phases&4);});std::cerr<<"PHYSICAL20B3_ORACLE_V5 bytes="<<p.bytes<<" compile_ms="<<std::chrono::duration<double,std::milli>(compiled-started).count()<<" allocation_execute_ms="<<std::chrono::duration<double,std::milli>(executed-compiled).count()<<" static_graph_roots="<<static_graph_roots<<" deferred_instances="<<metrics.deferred_instances<<" early_resolutions="<<metrics.early_resolutions<<" duplicate_dynamic_selectors="<<metrics.duplicate_dynamic_selectors<<'\n';
+    auto pointers=[&](auto&& self,T type,U offset,std::vector<U>& out,unsigned depth)->void{require(depth<128,"V5 pointer slot depth");if(auto* d=m->types.derived(type)){if(d->kind==D::pointer||ref(d->kind)){out.push_back(offset);return;}if(cv(d->kind)){self(self,d->child,offset,out,depth+1);return;}require(d->kind==D::bounded_array,"V5 unsupported array");auto stride=lc.get(d->child).size;for(U i=0;i<d->extent;++i)self(self,d->child,offset+i*stride,out,depth+1);return;}if(auto id=named(type);id){const auto* r=m->types.find(id);require(r!=nullptr,"V5 ABI record");if(r->kind!=semantic_named_kind::record)return;auto& l=lc.get(type);std::size_t i=0;for(auto b:m->types.bases(id))self(self,m->types.named(b.who),offset+l.bases[i++],out,depth+1);i=0;for(auto field:m->types.members(id))self(self,field.type,offset+l.members[i++],out,depth+1);}};
+    std::vector<region> regions;auto add_region=[&](std::string who,T type,U offset){auto& l=lc.get(type);region r{std::move(who),shape(shape,type,0),offset,l.size,l.alignment,{}};pointers(pointers,type,0,r.pointers,0);regions.push_back(std::move(r));};
+    for(std::uint32_t i=1;i<=m->objects.object_count();++i){auto* o=m->objects.object(i);require(o!=nullptr,"physical object");add_region(names.get(o->who),o->type,p.objects[i-1].offset);}
+    const auto canonical=c.canonical_type_order();require(canonical.size()==p.canonical_roots.size(),"canonical region catalog");for(std::size_t i=0;i<canonical.size();++i)add_region("@canonical:"+shape(shape,canonical[i],0),canonical[i],p.canonical_roots[i].offset);
+    physical_audit20b2::emit(image,std::move(regions));
+}
+// Census examines each type-owned rule once and every explicit link/initialization.
+// No expansion to instance links. Full compile/execute attempted only on supported slice.
+void physical20b2_dependencies(const fs::path& manifest){
+    using namespace physical20b;frontend f(manifest,8);std::unique_ptr<header_compilation> m;require_stage(compile_project_semantics(f.c,f.p,f.f,op,f.d,m),f.d,"20B2 real semantics");require(m!=nullptr,"20B2 missing G");
+    layout_compiler lc(m->types);std::uint64_t rules=0,rule_dynamic_targets=0,rule_dynamic_sources=0,rule_final_refs=0,explicit_dynamic_targets=0,explicit_dynamic_sources=0,explicit_final_refs=0,dynamic_initializations=0,failed_rules=0,failed_links=0,failed_initializations=0;std::map<std::string,std::uint64_t> failures;
+    auto is_ref=[&](T t){auto* d=m->types.derived(unqual(m->types,t));return d&&ref(d->kind);};
+    auto object=[&](identity_ref id){auto* o=m->objects.object(m->objects.find_object(id));require(o!=nullptr,"census object WHO");return o->type;};
+    for(std::uint32_t i=1;i<=m->identities.size();++i){auto id=m->identities.at_slot(i);if(id.kind()!=identity_kind::type)continue;for(const auto& b:m->binding_program(id)){++rules;try{auto root=m->types.named(id);auto target=lower(*m,lc,root,b.target_path);auto source=lower(*m,lc,b.static_referent?object(b.static_referent):root,b.referent_path);rule_dynamic_targets+=!target.address.dereferences.empty();rule_dynamic_sources+=!source.address.dereferences.empty();rule_final_refs+=is_ref(source.type);}catch(const unsupported& e){++failed_rules;++failures[e.what()];}}}
+    for(const auto& b:m->objects.explicit_links()){try{auto target=lower(*m,lc,object(b.target.object),b.target.member);auto source=lower(*m,lc,object(b.source.object),b.source.member);explicit_dynamic_targets+=!target.address.dereferences.empty();explicit_dynamic_sources+=!source.address.dereferences.empty();explicit_final_refs+=is_ref(source.type);}catch(const unsupported& e){++failed_links;++failures[e.what()];}}
+    for(const auto& w:m->objects.initializations()){try{dynamic_initializations+=!lower(*m,lc,object(w.target.object),w.target.member).address.dereferences.empty();}catch(const unsupported& e){++failed_initializations;++failures[e.what()];}}
+    auto root_line=[&](char kind,std::uint32_t ordinal,file_id id){const auto* file=f.c.find(id);require(file!=nullptr,"dependency root file");const auto data=f.c.snapshot(id);std::cout<<"F\t"<<kind<<'\t'<<ordinal<<'\t'<<audit15c::hex(audit15c::path_name(file->path))<<'\t'<<data.size()<<'\t'<<audit15c::fingerprint(data)<<'\n';};
+    std::uint32_t ordinal=0;for(auto id:f.c.headers())root_line('H',++ordinal,id);ordinal=0;for(auto id:f.c.sources())root_line('S',++ordinal,id);
+    for(const auto& [reason,n]:failures)std::cout<<"LOWER_FAILURE "<<n<<' '<<reason<<'\n';
+    std::cout<<"PHYSICAL20B2_DEPENDENCIES rules="<<rules<<" rule_dynamic_targets="<<rule_dynamic_targets<<" rule_dynamic_sources="<<rule_dynamic_sources<<" rule_final_refs="<<rule_final_refs<<" explicit_links="<<m->objects.explicit_links().size()<<" explicit_dynamic_targets="<<explicit_dynamic_targets<<" explicit_dynamic_sources="<<explicit_dynamic_sources<<" explicit_final_refs="<<explicit_final_refs<<" dynamic_initializations="<<dynamic_initializations<<" failed_rules="<<failed_rules<<" failed_links="<<failed_links<<" failed_initializations="<<failed_initializations<<'\n';
+    try{const auto start=std::chrono::steady_clock::now();compiler c(*m);const auto p=c.compile();const auto built=std::chrono::steady_clock::now();std::cout<<"PHYSICAL20B2_PLAN bytes="<<p.bytes<<" recipes="<<p.recipes.size()<<" recipe_ops="<<p.recipe_operations()<<" descriptors="<<p.graph.size()<<" explicit_links="<<p.links.size()<<" canonical_roots="<<p.canonical_roots.size()<<" dynamic_descriptors="<<p.dynamic_targets.size()<<" compile_ms="<<std::chrono::duration<double,std::milli>(built-start).count()<<'\n';
+        // Cap is a research safety limit, not a semantic limit. Never publish an unverified image.
+        check(p.bytes<=2ull*1024*1024*1024,"research image exceeds 2 GiB cap");std::vector<std::byte> image(static_cast<std::size_t>(p.bytes));const auto exec_start=std::chrono::steady_clock::now();execution_metrics metrics;p.execute(image,&metrics);const auto end=std::chrono::steady_clock::now();std::cout<<"PHYSICAL20B2_REAL_EXECUTED execute_ms="<<std::chrono::duration<double,std::milli>(end-exec_start).count()<<" deferred_instances="<<metrics.deferred_instances<<" early_resolutions="<<metrics.early_resolutions<<" duplicate_dynamic_selectors="<<metrics.duplicate_dynamic_selectors<<'\n';
+    }catch(const unsupported& e){std::cout<<"PHYSICAL20B2_REAL_BLOCKER "<<e.what()<<'\n';}
 }
 
 void reuse_contract(const fs::path& dir,const fs::path& manifest){
@@ -363,4 +1013,4 @@ struct ShapeE { int z[8]{8,7,6,5,4,3,2,1}; char label[8]="xyz"; ShapeE(){z[2]=42
     std::cout<<"HEADER_IDENTITY_EXECUTION_CONTRACT_PASS masks=1 shadow=1 growth=1 collision=1 macro=1\n";
     std::cout<<"HEADER_COMPILER_DECLARATIONS_CONTRACT_PASS\nHEADER_COMPILER_TEMPLATES_CONTRACT_PASS requests=5 replays=3 hits=2\n";}
 }
-int main(int argc,char** argv){try{if(argc==1)contract();else if(argc==2)compile(path(argv[1]));else if(argc==3&&std::string_view(argv[1])=="--audit")compile(path(argv[2]),true);else if(argc==3&&std::string_view(argv[1])=="--audit-shared")compile(path(argv[2]),true,semantic_program_mode::selective);else if(argc==3&&std::string_view(argv[1])=="--profile")real_project(path(argv[2]),semantic_program_mode::direct,true);else if(argc==3&&std::string_view(argv[1])=="--profile-shared")real_project(path(argv[2]),semantic_program_mode::selective,true);else if(argc==3&&std::string_view(argv[1])=="--project-shared")real_project(path(argv[2]),semantic_program_mode::selective);else if(argc==3&&std::string_view(argv[1])=="--census")structural_census(path(argv[2]));else if(argc==3&&std::string_view(argv[1])=="--cpu-loop")cpu_loop(path(argv[2]));else if(argc==3&&std::string_view(argv[1])=="--cpu-phases")cpu_phases(path(argv[2]));else if(argc==3&&std::string_view(argv[1])=="--header-input")header_input(path(argv[2]));else if(argc==3&&std::string_view(argv[1])=="--prepare-only")prepare_only(path(argv[2]));else if(argc==3&&std::string_view(argv[1])=="--project")real_project(path(argv[2]));else throw std::runtime_error("args: [project.json] or --prepare-only project.json");return 0;}catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}}
+int main(int argc,char** argv){try{if(argc==1)contract();else if(argc==2)compile(path(argv[1]));else if(argc==3&&std::string_view(argv[1])=="--audit")compile(path(argv[2]),true);else if(argc==3&&std::string_view(argv[1])=="--audit-shared")compile(path(argv[2]),true,semantic_program_mode::selective);else if(argc==3&&std::string_view(argv[1])=="--profile")real_project(path(argv[2]),semantic_program_mode::direct,true);else if(argc==3&&std::string_view(argv[1])=="--profile-shared")real_project(path(argv[2]),semantic_program_mode::selective,true);else if(argc==3&&std::string_view(argv[1])=="--project-shared")real_project(path(argv[2]),semantic_program_mode::selective);else if(argc==3&&std::string_view(argv[1])=="--census")structural_census(path(argv[2]));else if(argc==3&&std::string_view(argv[1])=="--cpu-loop")cpu_loop(path(argv[2]));else if(argc==3&&std::string_view(argv[1])=="--cpu-phases")cpu_phases(path(argv[2]));else if(argc==3&&std::string_view(argv[1])=="--header-input")header_input(path(argv[2]));else if(argc==3&&std::string_view(argv[1])=="--prepare-only")prepare_only(path(argv[2]));else if(argc==3&&std::string_view(argv[1])=="--project")real_project(path(argv[2]));else if(argc==3&&std::string_view(argv[1])=="--source-audit")source15_audit(path(argv[2]));else if(argc==3&&std::string_view(argv[1])=="--source-project")source15_project(path(argv[2]));else if(argc==3&&std::string_view(argv[1])=="--source-contract")source15_contract(path(argv[2]));else if(argc==3&&std::string_view(argv[1])=="--source-context-contract")source_context_contract(path(argv[2]));else if(argc==3&&std::string_view(argv[1])=="--source15b-audit")source15b_audit(path(argv[2]));else if(argc==3&&std::string_view(argv[1])=="--source15b-structural")source15b_structural(path(argv[2]));else if(argc==3&&std::string_view(argv[1])=="--source15b-project")source15b_project(path(argv[2]));else if(argc==3&&std::string_view(argv[1])=="--source15c-full")source15c_full(path(argv[2]));else if(argc==3&&std::string_view(argv[1])=="--source20a-full")source20a_full(path(argv[2]));else if(argc==3&&std::string_view(argv[1])=="--source20a2-lifecycle")source20a2_lifecycle(path(argv[2]));else if(argc==3&&std::string_view(argv[1])=="--physical20b-fixture")physical20b_fixture(path(argv[2]));else if(argc==3&&std::string_view(argv[1])=="--physical20b-census")physical20b_census(path(argv[2]));else if(argc==3&&std::string_view(argv[1])=="--physical20b-reject")physical20b_reject(path(argv[2]));else if(argc==3&&std::string_view(argv[1])=="--physical20b2-oracle")physical20b2_oracle(path(argv[2]));else if(argc==3&&std::string_view(argv[1])=="--physical20b2-layout")physical20b2_oracle(path(argv[2]),true);else if(argc==3&&std::string_view(argv[1])=="--physical20b2-dependencies")physical20b2_dependencies(path(argv[2]));else if(argc==3&&std::string_view(argv[1])=="--source16-phases")source16_phases(path(argv[2]),8);else if(argc==3&&std::string_view(argv[1])=="--source17-events")source17_events(path(argv[2]));else if(argc==3&&std::string_view(argv[1])=="--source-header-phase")source_header_phase(path(argv[2]));else if(argc==3&&std::string_view(argv[1])=="--unified-audit")source15_unified_audit(path(argv[2]));else throw std::runtime_error("args: [project.json] or --prepare-only project.json");return 0;}catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}}
